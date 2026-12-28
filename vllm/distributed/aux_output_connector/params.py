@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Checks of the requests of an engine that delivers auxiliary outputs as
-objects."""
+"""Request validation for inline and object auxiliary outputs."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.aux_output_connector.fields import SAMPLED_FIELD_BINDERS
 from vllm.distributed.aux_output_connector.object_store import aux_object_cache_salt
 from vllm.exceptions import VLLMValidationError
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -39,6 +40,28 @@ def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) 
     engine hashes the prompt itself."""
     config = vllm_config.aux_output_config
     params = request.sampling_params
+    if params is not None and (names := params.sampled_aux_fields):
+        if (
+            not isinstance(names, list)
+            or not all(isinstance(n, str) and n in SAMPLED_FIELD_BINDERS for n in names)
+            or len(set(names)) != len(names)
+        ):
+            raise VLLMValidationError(
+                "Expected unique registered sampled auxiliary fields",
+                parameter="sampled_aux_fields",
+            )
+        spec = vllm_config.speculative_config
+        if (
+            not current_platform.is_cuda_alike()
+            or vllm_config.model_config.is_diffusion
+            or (spec and spec.enable_adaptive_verification)
+            or request.resumable
+        ):
+            raise VLLMValidationError(
+                "Sampled auxiliary fields require autoregressive GPU generation "
+                "without adaptive verification or streaming input",
+                parameter="sampled_aux_fields",
+            )
     key_prefix = config.object_key_prefix
     if key_prefix is None or not config.enabled or params is None:
         for name in ("aux_output_start", "aux_output_end"):

@@ -459,6 +459,8 @@ class SamplingParams(
     already-returned prefix to avoid duplicating routing for prompt tokens
     covered by earlier turns. Default 0 returns routing for all prompt
     tokens."""
+    sampled_aux_fields: list[str] | None = None
+    """Plugin fields to return inline for the rows predicting generated tokens."""
     aux_output_start: int | None = None
     """First absolute token position to list from the auxiliary object store.
     Overrides `routed_experts_prompt_start`. Rows before it are still stored
@@ -513,6 +515,7 @@ class SamplingParams(
         aux_output_end: int | None = None,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
+        sampled_aux_fields: list[str] | None = None,
     ) -> "SamplingParams":
         if logit_bias is not None:
             # Fast path uses a dict comprehension; on failure we iterate once
@@ -579,6 +582,7 @@ class SamplingParams(
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
+            sampled_aux_fields=sampled_aux_fields,
             aux_output_start=aux_output_start,
             aux_output_end=aux_output_end,
             trace_decode_token_ids=trace_decode_token_ids,

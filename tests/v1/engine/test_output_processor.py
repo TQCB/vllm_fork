@@ -57,6 +57,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -2234,3 +2235,55 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
     assert isinstance(final.outputs, list)
     assert final.outputs[0].token_ids == [10, 11]
     assert final.outputs[0].aux_objects == listing
+
+
+@pytest.mark.parametrize("kind", list(RequestOutputKind))
+@pytest.mark.parametrize("read_first", [True, False])
+def test_sampled_aux_tracks_buffered_tokens(kind: RequestOutputKind, read_first: bool):
+    processor = OutputProcessor(tokenizer=None, collect_stats=False, stream_interval=2)
+    queue = RequestOutputCollector(kind, request_id="a")
+    request = EngineCoreRequest(
+        request_id="a",
+        external_req_id="a",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(
+            detokenize=False, output_kind=kind, sampled_aux_fields=["score"]
+        ),
+        pooling_params=None,
+    )
+    processor.add_request(request, prompt=None, queue=queue)
+    encoder, decoder = MsgpackEncoder(), MsgpackDecoder(EngineCoreOutput)
+    for token in range(3, 6):
+        output = EngineCoreOutput(
+            request_id="a",
+            new_token_ids=[token],
+            sampled_aux={"score": np.array([[token - 1]], dtype=np.float32)},
+            finish_reason=FinishReason.LENGTH if token == 5 else None,
+        )
+        processor.process_outputs([decoder.decode(encoder.encode(output))])
+        if token == 3 and read_first:
+            early = queue.get_nowait()
+            if kind == RequestOutputKind.FINAL_ONLY:
+                assert early is None
+            else:
+                assert isinstance(early, RequestOutput)
+                assert early.outputs[0].sampled_aux is not None
+                assert early.outputs[0].token_ids == [3]
+                np.testing.assert_array_equal(
+                    early.outputs[0].sampled_aux["score"], [[2]]
+                )
+    final = queue.get_nowait()
+    assert final is not None and final.finished
+    assert isinstance(final, RequestOutput)
+    completion = final.outputs[0]
+    assert completion.sampled_aux is not None
+    expected = [4, 5] if read_first and kind == RequestOutputKind.DELTA else [3, 4, 5]
+    assert completion.token_ids == expected
+    np.testing.assert_array_equal(
+        completion.sampled_aux["score"], np.array(expected)[:, None] - 1
+    )

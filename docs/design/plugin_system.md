@@ -186,6 +186,52 @@ ROCm gfx10xx previously matched the shared capability-10 check intended for NVID
 
 If you already set explicit prefill/decode grids, an unset `max_decode_cudagraph_capture_tokens` no longer supplies the former 8192-token budget on gfx10xx; set it to `8192` to preserve that bound.
 
+## Inline fields for generated tokens
+
+A general plugin can register a small floating-point signal for the Python GPU
+engine. Install the plugin in the engine and worker environments, using the
+`vllm.general_plugins` entry point above to call `register`:
+
+```python
+from vllm.distributed.aux_output_connector.fields import SAMPLED_FIELD_BINDERS
+
+
+def bind_norm(model, vllm_config):
+    def snapshot(num_rows, ctx):
+        scores = ctx.hidden_states.float().norm(dim=-1, keepdim=True)
+        return {"norm": scores}, {}
+
+    return snapshot
+
+
+def register():
+    SAMPLED_FIELD_BINDERS["norm"] = bind_norm
+```
+
+The binder runs once per worker on first use. Return one stable tensor named
+like the registration, shaped `[num_rows, width]`, without object metadata.
+Compute each row independently: speculative candidates can be rejected later.
+Do not synchronize the GPU, change model state, or use distributed collectives.
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(model="facebook/opt-125m")
+params = SamplingParams(max_tokens=8, sampled_aux_fields=["norm"])
+output = llm.generate("Hello", params)[0].outputs[0]
+for token, row in zip(output.token_ids, output.sampled_aux["norm"], strict=True):
+    print(token, row[0])
+```
+
+For prompt `[a, b]` and generation `[c, d]`, the rows come from `b` and `c`,
+which predicted `c` and `d`. No other prompt rows are collected. With
+`AsyncLLM.generate` and `RequestOutputKind.DELTA`, each chunk contains only
+its own rows. Cumulative and final outputs cover their full token lists.
+Values are float32 NumPy arrays; no object store or `AuxOutputConfig` is needed.
+Omitting `sampled_aux_fields` leaves `sampled_aux` unset. This path supports
+CUDA and ROCm autoregressive generation, not adaptive verification, streaming
+input, or the HTTP frontend.
+
 ## Compatibility Guarantee
 
 vLLM guarantees the interface of documented plugins, such as `ModelRegistry.register_model`, will always be available for plugins to register models. However, it is the responsibility of plugin developers to ensure their plugins are compatible with the version of vLLM they are targeting. For example, `"vllm_add_dummy_model.my_llava:MyLlava"` should be compatible with the version of vLLM that the plugin targets.

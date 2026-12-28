@@ -183,6 +183,8 @@ class StreamingUpdate:
 
 
 class RequestState:
+    sampled_aux_chunks: dict[str, list[np.ndarray]] | None = None
+
     def __init__(
         self,
         request_id: str,
@@ -241,7 +243,6 @@ class RequestState:
             RequestStateStats(arrival_time=arrival_time) if collect_stats else None
         )
 
-        # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
         self.aux_objects: list[tuple[str, int, int]] | None = None
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
@@ -553,7 +554,15 @@ class RequestState:
             if delta:
                 self.sampling_mask_chunks.clear()
 
-        # Concatenate routed experts on finish
+        sampled_aux = None
+        if self.sampled_aux_chunks:
+            sampled_aux = {
+                name: chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+                for name, chunks in self.sampled_aux_chunks.items()
+            }
+            if delta:
+                self.sampled_aux_chunks.clear()
+
         routed_experts = None
         if finished and self.routed_experts_chunks:
             routed_experts = np.concatenate(self.routed_experts_chunks, axis=0)
@@ -564,6 +573,7 @@ class RequestState:
             token_ids=token_ids,
             routed_experts=routed_experts,
             aux_objects=self.aux_objects,
+            sampled_aux=sampled_aux,
             sampling_mask=sampling_mask,
             logprobs=logprobs,
             cumulative_logprob=self.logprobs_processor.cumulative_logprob,
@@ -879,6 +889,13 @@ class OutputProcessor:
                         req_state, engine_core_output, num_prev_tokens
                     )
 
+                if engine_core_output.sampled_aux:
+                    if req_state.sampled_aux_chunks is None:
+                        req_state.sampled_aux_chunks = {}
+                    for name, rows in engine_core_output.sampled_aux.items():
+                        req_state.sampled_aux_chunks.setdefault(name, []).append(
+                            rows[: len(new_token_ids)]
+                        )
                 if engine_core_output.new_sampling_mask is not None:
                     req_state.sampling_mask_chunks.append(
                         engine_core_output.new_sampling_mask

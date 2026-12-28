@@ -3024,6 +3024,11 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
+                        sampled_aux=model_runner_output.accepted_aux(
+                            req_id, len(new_token_ids)
+                        )
+                        if model_runner_output.sampled_aux
+                        else None,
                     )
                 )
             else:

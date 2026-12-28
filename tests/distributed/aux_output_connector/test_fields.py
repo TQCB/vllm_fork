@@ -25,6 +25,7 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     FIELD_BINDERS,
     HIDDEN_STATES,
+    SAMPLED_FIELD_BINDERS,
     TOPK_LOGPROBS,
     TOPK_TOKEN_IDS,
     AuxFieldCapturer,
@@ -38,12 +39,14 @@ from vllm.distributed.aux_output_connector.object_store import (
     read_aux_tensors_batch,
     verify_aux_rows,
 )
+from vllm.distributed.aux_output_connector.sampled import SampledFields
 from vllm.distributed.aux_output_connector.worker import (
     ObjectAuxOutputWorkerConnector,
     configure_hidden_state_layers,
 )
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 pytestmark = pytest.mark.cpu_test
@@ -981,3 +984,35 @@ def test_window_skips_head_rows_before_topk(dist_init, window):
         assert torch.equal(got_hidden, hidden[3:6])
     finally:
         worker.close()
+
+
+def test_sampled_fields_follow_logits_not_prompt_or_rejected_drafts(monkeypatch):
+    def snapshot(n, ctx):
+        assert n == 4
+        return {"score": ctx.hidden_states[:, :1]}, {}
+
+    monkeypatch.setitem(SAMPLED_FIELD_BINDERS, "score", lambda model, config: snapshot)
+    batch = InputBatch.make_dummy(
+        4, 16, InputBuffers(4, 16, torch.device("cpu")), is_prefill=True
+    )
+    first, off, partial, last = batch.req_ids
+    batch.prefill_len_np[2] = 8
+    batch.logits_indices = torch.tensor([3, 7, 11, 13, 14, 15])
+    batch.cu_num_logits_np = np.array([0, 1, 2, 3, 6])
+    fields = SampledFields()
+    hidden = torch.arange(32, dtype=torch.float32).reshape(16, 2)
+    assert fields.capture(batch, hidden) is None
+    config = create_test_vllm_config()
+    for req_id in (last, partial, first):
+        fields.add_request(req_id, ["score"], torch.nn.Identity(), config)
+    pending = fields.capture(batch, hidden)
+    assert pending is not None
+    copied = pending.copy_to_cpu()
+    assert set(copied) == {first, last}
+    output = ModelRunnerOutput(req_ids=batch.req_ids, sampled_aux=copied)
+    assert output.accepted_aux(off, 1) is None
+    assert output.accepted_aux(last, 0) is None
+    a, b = output.accepted_aux(first, 1), output.accepted_aux(last, 2)
+    assert a is not None and b is not None
+    np.testing.assert_array_equal(a["score"], [[6]])
+    np.testing.assert_array_equal(b["score"], [[26], [28]])

@@ -4,6 +4,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -471,7 +472,23 @@ class PipelinedEngine:
             prompt_logprobs_dict={},
             pooler_output=[],
         )
-        self.scheduler.update_from_output(scheduler_output, model_runner_output)
+        model_runner_output.sampled_aux = {
+            req_id: {"score": np.array([*tokens, -1], dtype=np.float32)[:, None]}
+            for req_id, tokens in zip(req_ids, sampled_token_ids)
+        }
+        results = self.scheduler.update_from_output(
+            scheduler_output, model_runner_output
+        )
+        for result in results.values():
+            for output in result.outputs:
+                if output.new_token_ids:
+                    assert output.sampled_aux is not None
+                    assert (
+                        output.sampled_aux["score"][:, 0].tolist()
+                        == output.new_token_ids
+                    )
+                else:
+                    assert output.sampled_aux is None
 
     def run(
         self,

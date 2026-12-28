@@ -42,6 +42,7 @@ from vllm.compilation.wrapper import (
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
+from vllm.distributed.aux_output_connector.sampled import SampledFields
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     attach_aux_output_connector,
@@ -226,6 +227,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    sampled_fields: SampledFields | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -408,7 +411,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
-        # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
@@ -1349,6 +1351,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
+        if self.sampled_fields is not None:
+            self.sampled_fields.requests.pop(req_id, None)
         self.draft_tokens_handler.discard(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -1443,6 +1447,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None
                 self.sampler.add_request(req_index, new_req_data.sampling_params)
+                if names := new_req_data.sampling_params.sampled_aux_fields:
+                    if self.sampled_fields is None:
+                        self.sampled_fields = SampledFields()
+                    self.sampled_fields.add_request(
+                        req_id, names, self.model, self.vllm_config
+                    )
                 assert self.prompt_logprobs_worker is not None
                 self.prompt_logprobs_worker.add_request(
                     req_id, req_index, new_req_data.sampling_params
@@ -2526,6 +2536,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_stream=self.output_copy_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
+            sampled_fields=self.sampled_fields.capture(input_batch, hidden_states)
+            if self.sampled_fields is not None and self.sampled_fields.requests
+            else None,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),

@@ -280,6 +280,10 @@ FIELD_BINDERS: dict[str, FieldBinder] = {
 }
 
 
+# Object binders may expose full activations; inline access requires explicit opt-in.
+SAMPLED_FIELD_BINDERS: dict[str, FieldBinder] = {}
+
+
 class AuxFieldCapturer:
     """Capture auxiliary fields enabled by `AuxOutputConfig.aux_fields`."""
 

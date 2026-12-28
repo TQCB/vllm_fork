@@ -100,6 +100,7 @@ class CompletionOutput:
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
     weight_versions: list[WeightVersionSpan] | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    sampled_aux: dict[str, np.ndarray] | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -251,6 +252,14 @@ class RequestOutput:
                         # Like finish_reason, spans come only with the terminal output.
                         completion.weight_versions = next_completion.weight_versions
                         completion.aux_objects = next_completion.aux_objects
+                        if next_completion.sampled_aux:
+                            if completion.sampled_aux is None:
+                                completion.sampled_aux = next_completion.sampled_aux
+                            else:
+                                for name, rows in next_completion.sampled_aux.items():
+                                    completion.sampled_aux[name] = np.concatenate(
+                                        (completion.sampled_aux[name], rows)
+                                    )
                         completion.finish_reason = next_completion.finish_reason
                         completion.stop_reason = next_completion.stop_reason
                     else:

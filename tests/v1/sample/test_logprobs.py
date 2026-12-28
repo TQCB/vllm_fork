@@ -24,6 +24,7 @@ from tests.v1.sample.utils import (
 from vllm import SamplingParams, TokensPrompt
 from vllm.config.model import LogprobsMode
 from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.distributed.aux_output_connector.fields import SAMPLED_FIELD_BINDERS
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
@@ -2004,3 +2005,27 @@ def test_multimodal_oov_prompt_logprobs(vllm_runner, llava_oov_model_path: str) 
         assert entry is not None
         assert entry[image_token_id].logprob == -math.inf
         assert entry[image_token_id].rank == image_token_id + 1
+
+
+def test_sampled_aux_inline(vllm_runner, monkeypatch):
+    def snapshot(n, ctx):
+        return {"norm": ctx.hidden_states.float().norm(dim=-1, keepdim=True)}, {}
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setitem(SAMPLED_FIELD_BINDERS, "norm", lambda model, config: snapshot)
+    with vllm_runner(
+        "facebook/opt-125m",
+        enforce_eager=True,
+        max_num_seqs=2,
+        max_num_batched_tokens=8,
+        enable_chunked_prefill=True,
+    ) as runner:
+        on = SamplingParams(
+            temperature=0, max_tokens=3, ignore_eos=True, sampled_aux_fields=["norm"]
+        )
+        off = SamplingParams(temperature=0, max_tokens=3, ignore_eos=True)
+        first, second = runner.llm.generate(["Hello " * 20, "Hello"], [on, off])
+        scores = first.outputs[0].sampled_aux["norm"]
+        assert scores.shape == (3, 1)
+        assert np.isfinite(scores).all() and (scores > 0).all()
+        assert second.outputs[0].sampled_aux is None
