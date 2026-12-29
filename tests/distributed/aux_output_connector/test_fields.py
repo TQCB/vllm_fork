@@ -30,6 +30,7 @@ from vllm.distributed.aux_output_connector.fields import (
     TOPK_TOKEN_IDS,
     AuxFieldCapturer,
     FieldCaptureContext,
+    FieldSpec,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
@@ -998,7 +999,7 @@ class _IntermediateModel(torch.nn.Module):
 
 
 def test_inline_fields_keep_computed_rows_and_actual_positions():
-    config = create_test_vllm_config()
+    config = create_test_vllm_config(model_config_kwargs={"enforce_eager": True})
     config.aux_output_config = AuxOutputConfig(
         inline_fields=["score", "routes", HIDDEN_STATES]
     )
@@ -1056,3 +1057,101 @@ def test_inline_fields_fill_cache_gaps_without_repeating_preempted_rows():
     ]
     state.append(4, {"score": np.arange(4, 10)}, 10)
     assert state.take() is None
+
+
+class _BufferedModel(torch.nn.Module):
+    replicated_aux_output_fields = persistent_aux_output_fields = {"score"}
+
+    def __init__(self, capacity: int):
+        super().__init__()
+        self.score = torch.empty(capacity)
+        self.reads = 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.score[: len(x)].copy_(x[:, 0] + 1)
+        return -x
+
+    def gather_aux_outputs(self) -> dict[str, torch.Tensor]:
+        self.reads += 1
+        return {"score": self.score}
+
+
+@pytest.mark.parametrize("owner", [True, False])
+def test_inline_fields_replicated_tp_ownership(monkeypatch, owner):
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=owner),
+    )
+    config = create_test_vllm_config()
+    config.parallel_config.tensor_parallel_size = 2
+    config.device_config.device_type = "cpu"
+    config.aux_output_config = AuxOutputConfig(inline_fields=["score", HIDDEN_STATES])
+    model = _BufferedModel(config.scheduler_config.max_num_batched_tokens)
+    worker = get_aux_output_connector(model, config)
+    worker.initialize_output_storage(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    buffers = InputBuffers(2, 8, torch.device("cpu"))
+    for value, (size, active) in enumerate([(8, 7), (8, 2), (4, 3), (8, 8)], start=1):
+        batch = InputBatch.make_dummy(2, active, buffers)
+        batch.num_tokens_after_padding = size
+        inputs = torch.full((size, 2), float(value))
+        inputs[active:] = float("nan")
+        hidden = model(inputs)
+        pending = worker.prepare_output(
+            batch, FieldCaptureContext(hidden_states=hidden)
+        )
+        if not owner:
+            assert pending is None and model.reads == 0
+            continue
+        assert pending is not None
+        model.score.zero_()
+        hidden.zero_()
+        pending.enqueue_cpu_copy(np.array([0, 1]), np.array([0, 0]))
+        output = pending.process_output()
+        for rid, count in zip(batch.req_ids, batch.num_scheduled_tokens, strict=True):
+            fields = output[rid].fields
+            assert fields is not None
+            np.testing.assert_array_equal(fields["score"], np.full(count, value + 1))
+            np.testing.assert_array_equal(
+                fields[HIDDEN_STATES], np.full((count, 2), -value)
+            )
+    worker.close()
+
+
+def test_inline_fields_require_stable_storage():
+    config = create_test_vllm_config()
+    config.model_config.enforce_eager = False
+    config.device_config.device_type = "cpu"
+    config.aux_output_config = AuxOutputConfig(inline_fields=["score"])
+    with pytest.raises(ValueError, match="persistent_aux_output_fields"):
+        AuxFieldCapturer(_IntermediateModel(), config)
+    capacity = config.scheduler_config.max_num_batched_tokens
+    with pytest.raises(ValueError, match="capacity"):
+        AuxFieldCapturer(_BufferedModel(capacity - 1), config)
+    model = _BufferedModel(capacity)
+    cap = AuxFieldCapturer(model, config)
+    for replacement in (model.score.view(torch.int32), model.score.clone()):
+        model.score = replacement
+        with pytest.raises(ValueError, match="persistent buffer changed"):
+            cap.snapshot_inline(2, 4, FieldCaptureContext())
+
+
+def test_inline_fields_reject_shards_and_collectives(monkeypatch):
+    config = create_test_vllm_config()
+    config.parallel_config.tensor_parallel_size = 2
+    config.aux_output_config = AuxOutputConfig(inline_fields=["score"])
+    model = _IntermediateModel()
+    with pytest.raises(ValueError, match="replicated_aux_output_fields"):
+        AuxFieldCapturer(model, config)
+    for collective in (True, False):
+        binder = FieldSpec(FIELD_BINDERS[HIDDEN_STATES], tp_collective=collective)
+        monkeypatch.setitem(FIELD_BINDERS, "score", binder)
+        with pytest.raises(ValueError, match="replicated local binder"):
+            AuxFieldCapturer(model, config)
+
+
+def test_inline_fields_disabled_do_not_read_model_buffers():
+    model = _BufferedModel(4)
+    capturer = AuxFieldCapturer(model, create_test_vllm_config())
+    assert not capturer.has_fields and model.reads == 0

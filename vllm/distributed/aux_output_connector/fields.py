@@ -58,6 +58,7 @@ class FieldSpec:
 
     bind: FieldBinder
     tp_collective: bool = False
+    tp_replicated: bool = False
 
     def __call__(
         self, model: torch.nn.Module, vllm_config: VllmConfig
@@ -275,7 +276,7 @@ def _bind_topk_logprobs(
 
 
 FIELD_BINDERS: dict[str, FieldBinder] = {
-    HIDDEN_STATES: _bind_hidden_states,
+    HIDDEN_STATES: FieldSpec(_bind_hidden_states, tp_replicated=True),
     TOPK_LOGPROBS: FieldSpec(_bind_topk_logprobs, tp_collective=True),
 }
 
@@ -294,15 +295,29 @@ class AuxFieldCapturer:
         config = vllm_config.aux_output_config
         self._model_fields: set[str] = set()
         self._gather = None
+        self._buffers: dict[str, torch.Tensor] = {}
         inline = getattr(config, "inline_fields", ())
+        tp = bool(inline) and vllm_config.parallel_config.tensor_parallel_size > 1
         for name in sorted(config.aux_fields or inline):
             if inline and name not in FIELD_BINDERS:
-                self._model_fields.add(name)
+                if tp and name not in getattr(
+                    model, "replicated_aux_output_fields", ()
+                ):
+                    raise ValueError(
+                        f"{name}: TP requires replicated_aux_output_fields"
+                    )
+                if is_output_rank:
+                    self._model_fields.add(name)
                 continue
             if inline and name == TOPK_LOGPROBS:
                 raise ValueError("topk_logprobs requires object delivery")
             binder = FIELD_BINDERS[name]
-            if is_output_rank or getattr(binder, "tp_collective", False):
+            collective = getattr(binder, "tp_collective", False)
+            if tp and (collective or not getattr(binder, "tp_replicated", False)):
+                raise ValueError(
+                    f"{name}: inline TP requires a replicated local binder"
+                )
+            if is_output_rank or collective:
                 self._snapshots[name] = binder(model, vllm_config)
         if self._model_fields:
             self._gather = getattr(model, "gather_aux_outputs", None)
@@ -310,6 +325,30 @@ class AuxFieldCapturer:
                 raise ValueError(
                     f"Fields {sorted(self._model_fields)} require gather_aux_outputs()"
                 )
+            persistent = self._model_fields.intersection(
+                getattr(model, "persistent_aux_output_fields", ())
+            )
+            if (
+                not vllm_config.model_config.enforce_eager
+                and persistent != self._model_fields
+            ):
+                raise ValueError(
+                    "Graph execution requires persistent_aux_output_fields"
+                )
+            if persistent:
+                buffers = self._gather()
+                capacity = vllm_config.scheduler_config.max_num_batched_tokens
+                for name in persistent:
+                    rows = buffers[name]
+                    if rows.device.type != vllm_config.device_config.device_type:
+                        raise ValueError(
+                            f"{name}: expected a buffer on the model device"
+                        )
+                    if not rows.ndim or len(rows) < capacity:
+                        raise ValueError(f"{name}: expected capacity >= {capacity}")
+                    # Detach preserves the original storage even if the model later
+                    # replaces the tensor or rebinds its storage in place.
+                    self._buffers[name] = rows.detach()
 
     @property
     def has_fields(self) -> bool:
@@ -323,7 +362,16 @@ class AuxFieldCapturer:
             gathered = self._gather()
             for name in self._model_fields:
                 rows = gathered[name]
-                if rows.ndim == 0 or len(rows) != padded_rows:
+                if (buffer := self._buffers.get(name)) is not None:
+                    if (
+                        rows.dtype != buffer.dtype
+                        or not rows.is_set_to(buffer)
+                        or len(rows) < padded_rows
+                    ):
+                        raise ValueError(
+                            f"{name}: persistent buffer changed or too small"
+                        )
+                elif rows.ndim == 0 or len(rows) != padded_rows:
                     raise ValueError(f"{name}: expected {padded_rows} packed rows")
                 tensors[name] = rows[:num_rows].detach().clone()
         expected = self._snapshots.keys() | self._model_fields

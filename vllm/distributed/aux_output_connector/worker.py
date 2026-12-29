@@ -410,9 +410,6 @@ class AuxOutputWorkerConnector(ABC):
                 spec_config=getattr(vllm_config, "speculative_config", None),
             )
             self._uses_aux_hidden_states = True
-        # Field binders are bound on the owning output rank in
-        # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
-        # free of capture hooks.
         self._field_capturer = None
         self._vllm_config = vllm_config
         self._generation = 0
@@ -511,6 +508,8 @@ class AuxOutputWorkerConnector(ABC):
         binders (such as vocab-parallel `topk_logprobs`) run in lockstep;
         non-owning TP ranks drop their local results and return `None`.
         """
+        if self._inline_fields and self._field_capturer is None:
+            return None
         if not self._inline_fields and (
             self._step_metadata is None
             or (not self._owns_output() and self._field_capturer is None)
@@ -637,7 +636,14 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Create the output data plane once the KV cache layout is resolved."""
         if self._inline_fields:
-            self._field_capturer = AuxFieldCapturer(self._model, self._vllm_config)
+            owner = (
+                self._vllm_config.parallel_config.tensor_parallel_size == 1
+                or get_tp_group().is_first_rank
+            )
+            capturer = AuxFieldCapturer(
+                self._model, self._vllm_config, is_output_rank=owner
+            )
+            self._field_capturer = capturer if owner else None
             return
         if not get_tp_group().is_first_rank:
             return

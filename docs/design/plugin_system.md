@@ -195,7 +195,6 @@ from vllm import LLM, SamplingParams
 
 llm = LLM(
     model="facebook/opt-125m",
-    enforce_eager=True,
     aux_output_config={"inline_fields": ["hidden_states"]},
 )
 requests = llm.generate(["Hello", "Good morning"], SamplingParams(max_tokens=4))
@@ -222,25 +221,56 @@ cumulative and final outputs include all spans so far. Large tensors increase
 copy, transport and buffering costs. Leaving `inline_fields` empty disables this
 path and leaves `aux_outputs` unset.
 
-For a model plugin, save a signal during the forward pass, for example
-`self.score = intermediate.float().mean(dim=-1)`, and expose it on the model:
+### Model fields and graph replay
+
+Registered binders such as `hidden_states` run after the forward pass, including
+on graph replay. Other names come from `model.gather_aux_outputs()`. For eager
+execution only (`enforce_eager=True`), it can return tensors with exactly one
+row per packed forward input, including padding.
+
+For graph execution, declare persistent fields and allocate their full buffers
+before capture. For example, add the following to a model and call
+`save_score(intermediate)` in its forward pass on every step:
 
 ```python
+persistent_aux_output_fields = {"score"}
+replicated_aux_output_fields = {"score"}
+
+
+def init_score(self, vllm_config, device):
+    capacity = vllm_config.scheduler_config.max_num_batched_tokens
+    self.register_buffer("score", torch.empty(capacity, device=device), persistent=False)
+
+
+def save_score(self, intermediate: torch.Tensor) -> None:
+    self.score[: intermediate.shape[0]].copy_(intermediate.float().mean(dim=-1))
+
+
 def gather_aux_outputs(self) -> dict[str, torch.Tensor]:
     return {"score": self.score}
 ```
 
-Add `"score"` to `inline_fields` when running that model. Registered field
-binders such as `hidden_states` take precedence. Other names come from one
-call to the hook per step. Return tensors in packed forward order, including
-padding, with one leading row per input. The connector drops padding and
-rejected drafts. NumPy-compatible dtypes and trailing dimensions are preserved;
-bfloat16 is converted to float32.
+Call `init_score` during construction and include `"score"` in `inline_fields`.
+The hook must expose the same storage at initialization and after every step.
+Graph replay repeats device operations, not Python assignments. Overwrite the
+entire packed prefix in place for every capture size and eager fallback. The
+connector checks storage and capacity, not whether the plugin wrote new values.
+It snapshots real rows before reuse, drops rejected drafts, preserves trailing
+dimensions and NumPy-compatible dtypes, and converts bfloat16 to float32.
 
-This mode requires eager CUDA or ROCm generation without tensor or pipeline
-parallelism, microbatching, fast KV-sharing prefill, adaptive verification or
-resumable input. It does not combine with routed-expert capture or object
-delivery (including top-k logprobs). It does not extend HTTP response schemas.
+### Tensor parallelism
+
+Only declare `replicated_aux_output_fields` for complete values available on
+every tensor-parallel rank. Only rank zero reads the hook and copies rows to
+the host. The hook must not run collectives. A custom inline binder needs
+`FieldSpec(bind, tp_replicated=True)` and must also be local. The connector
+cannot infer whether values are sharded or identical from their shapes.
+
+This mode requires a CUDA or ROCm generation runner, not an encoder-only
+runner. It excludes pipeline and prefill context parallelism, microbatching,
+fast KV-sharing prefill, adaptive verification and resumable input. It does not
+combine with routed-expert capture or object delivery (including top-k logprobs).
+It does not extend HTTP response schemas.
 
 ## Compatibility Guarantee
 

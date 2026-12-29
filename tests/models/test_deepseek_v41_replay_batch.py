@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import AuxOutputConfig, CUDAGraphMode
 from vllm.forward_context import (
     BatchDescriptor,
     ForwardContext,
@@ -72,7 +72,7 @@ def state(monkeypatch, request):
     cfg.parallel_config.data_parallel_size = 1
     cfg.parallel_config.enable_expert_parallel = False
     cfg.parallel_config.prefill_context_parallel_size = getattr(request, "param", 1)
-    cfg.aux_output_config.enable_return_routed_experts = False
+    cfg.aux_output_config = AuxOutputConfig()
     cfg.compilation_config.fast_moe_cold_start = False
     cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     layers = DecoderReplayLayers(WINDOW, MagicMock(), MagicMock(), set(), "swa_first")
@@ -383,9 +383,16 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
 
 
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
-def test_aux_output_requests_keep_every_routing_row(state, cg_mode):
-    """R3 needs every prefill row even when final logits only need the window."""
-    state.vllm_config.aux_output_config.enable_return_routed_experts = True
+@pytest.mark.parametrize(
+    "aux_config",
+    [
+        AuxOutputConfig(enable_return_routed_experts=True),
+        AuxOutputConfig(inline_fields=["hidden_states"]),
+    ],
+    ids=["routed-experts", "inline-fields"],
+)
+def test_aux_output_requests_keep_every_row(state, cg_mode, aux_config):
+    state.vllm_config.aux_output_config = aux_config
     for index in range(3):
         state.add_request(
             index,

@@ -123,7 +123,6 @@ class AuxOutputConfig:
         `ignored_factors` if it does not affect the computation graph.
         """
         ignored_factors = {
-            "inline_fields",
             "enable_return_hidden_states",
             "return_topk_logprobs",
             "max_bytes",
