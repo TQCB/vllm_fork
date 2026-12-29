@@ -24,7 +24,7 @@ from tests.v1.sample.utils import (
 from vllm import SamplingParams, TokensPrompt
 from vllm.config.model import LogprobsMode
 from vllm.distributed import cleanup_dist_env_and_memory
-from vllm.distributed.aux_output_connector.fields import SAMPLED_FIELD_BINDERS
+from vllm.distributed.aux_output_connector.fields import FIELD_BINDERS, FieldSpec
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
@@ -2012,7 +2012,9 @@ def test_sampled_aux_inline(vllm_runner, monkeypatch):
         return {"norm": ctx.hidden_states.float().norm(dim=-1, keepdim=True)}, {}
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setitem(SAMPLED_FIELD_BINDERS, "norm", lambda model, config: snapshot)
+    monkeypatch.setitem(
+        FIELD_BINDERS, "norm", FieldSpec(lambda model, config: snapshot, sampled=True)
+    )
     with vllm_runner(
         "facebook/opt-125m",
         enforce_eager=True,

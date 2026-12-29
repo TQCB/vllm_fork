@@ -188,49 +188,99 @@ If you already set explicit prefill/decode grids, an unset `max_decode_cudagraph
 
 ## Inline fields for generated tokens
 
-A general plugin can register a small floating-point signal for the Python GPU
-engine. Install the plugin in the engine and worker environments, using the
-`vllm.general_plugins` entry point above to call `register`:
+For prompt `[a, b]` and generation `[c, d]`, the rows predicting `c` and `d`
+come from `b` and `c`. Each `CompletionOutput.sampled_aux` array has one row
+per `token_ids` entry, including when `AsyncLLM.generate` returns buffered
+`RequestOutputKind.DELTA` chunks. No object store or routed experts are needed.
+Omitting `sampled_aux_fields` leaves `sampled_aux` unset.
+
+### Model outputs
+
+Register each field in a general plugin installed in the engine and workers.
+The default `ModelField()` contract is **packed**: return a tensor with the
+same leading dimension and order as the forward input, including padding.
+The connector selects the rows that predicted tokens. For an expensive head,
+register **selected** instead and project only the requested rows. For example,
+these two fields compute the same intermediate-layer signal:
 
 ```python
-from vllm.distributed.aux_output_connector.fields import SAMPLED_FIELD_BINDERS
+import torch
+
+from vllm.distributed.aux_output_connector.fields import FIELD_BINDERS, ModelField
+from vllm.distributed.aux_output_connector.sampled import get_sampled_aux_indices
 
 
-def bind_norm(model, vllm_config):
+def register():
+    FIELD_BINDERS["norm"] = ModelField()
+    FIELD_BINDERS["fast_norm"] = ModelField(layout="selected")
+
+
+class ExampleModel(torch.nn.Module):
+    def forward(self, x):
+        h = self.first_layer(x)
+        indices = get_sampled_aux_indices()
+        self.aux = {}
+        if "norm" in indices:
+            self.aux["norm"] = h.norm(dim=-1, keepdim=True)
+        if "fast_norm" in indices:
+            self.aux["fast_norm"] = h[indices["fast_norm"]].norm(dim=-1, keepdim=True)
+        return self.last_layer(h)
+
+    def gather_aux_outputs(self) -> dict[str, torch.Tensor]:
+        outputs, self.aux = self.aux, {}
+        return outputs
+```
+
+Use these methods on the loaded model. The read-only index mapping is scoped
+to the forward. Each field has its own device indices in packed batch order,
+excluding unrequested sequences and incomplete prompt chunks. A selected
+field must return exactly those rows in that order. Do not infer the layout
+from the row count. The connector calls `gather_aux_outputs()` once after a
+forward requesting model fields. Reset temporary outputs on every forward.
+
+### Binder outputs
+
+For projections of final hidden states, register a binder instead. It receives
+only the selected rows and returns one named tensor without object metadata:
+
+```python
+from vllm.distributed.aux_output_connector.fields import FIELD_BINDERS, FieldSpec
+
+
+def bind_score(model, config):
     def snapshot(num_rows, ctx):
-        scores = ctx.hidden_states.float().norm(dim=-1, keepdim=True)
-        return {"norm": scores}, {}
+        return {"score": ctx.hidden_states.norm(dim=-1, keepdim=True)}, {}
 
     return snapshot
 
 
 def register():
-    SAMPLED_FIELD_BINDERS["norm"] = bind_norm
+    FIELD_BINDERS["score"] = FieldSpec(bind_score, sampled=True)
 ```
 
-The binder runs once per worker on first use. Return one stable tensor named
-like the registration, shaped `[num_rows, width]`, without object metadata.
-Compute each row independently: speculative candidates can be rejected later.
-Do not synchronize the GPU, change model state, or use distributed collectives.
+With this plugin installed:
 
 ```python
 from vllm import LLM, SamplingParams
 
 llm = LLM(model="facebook/opt-125m")
-params = SamplingParams(max_tokens=8, sampled_aux_fields=["norm"])
+params = SamplingParams(max_tokens=8, sampled_aux_fields=["score"])
 output = llm.generate("Hello", params)[0].outputs[0]
-for token, row in zip(output.token_ids, output.sampled_aux["norm"], strict=True):
+for token, row in zip(output.token_ids, output.sampled_aux["score"], strict=True):
     print(token, row[0])
 ```
 
-For prompt `[a, b]` and generation `[c, d]`, the rows come from `b` and `c`,
-which predicted `c` and `d`. No other prompt rows are collected. With
-`AsyncLLM.generate` and `RequestOutputKind.DELTA`, each chunk contains only
-its own rows. Cumulative and final outputs cover their full token lists.
-Values are float32 NumPy arrays; no object store or `AuxOutputConfig` is needed.
-Omitting `sampled_aux_fields` leaves `sampled_aux` unset. This path supports
-CUDA and ROCm autoregressive generation, not adaptive verification, streaming
-input, or the HTTP frontend.
+Both producers return device tensors `[rows, ...]` with stable trailing shapes
+and NumPy-compatible dtypes. Integer IDs and floating-point scores retain their
+dtype, except bfloat16 is promoted to float32. Compute rows independently:
+speculative candidates are copied before rejection, but only accepted tokens
+reach the caller. Do not synchronize the GPU or run collectives in producers.
+
+Model fields require `enforce_eager=True` because graph replay bypasses Python
+forward code. Binder snapshots run outside the graph. This Python API supports
+CUDA and ROCm autoregressive generation without tensor, pipeline or prefill
+context parallelism, microbatching, KV-sharing fast prefill, streaming input
+or adaptive verification. It does not add an HTTP response field.
 
 ## Compatibility Guarantee
 

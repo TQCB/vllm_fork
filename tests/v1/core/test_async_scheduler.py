@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from vllm.distributed.aux_output_connector.connector import AuxRequestOutput
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
@@ -391,10 +392,12 @@ class PipelinedEngine:
         scheduler: AsyncScheduler,
         queue_size: int,
         accept_drafts: Callable[[int, str, int], int] | None = None,
+        sampled_aux: bool = False,
     ):
         self.scheduler = scheduler
         self.queue_size = queue_size
         self.accept_drafts = accept_drafts
+        self.sampled_aux = sampled_aux
         # In-flight steps: (scheduler_output, new_reqs snapshot) in FIFO order.
         self.queue: deque[tuple[SchedulerOutput, list[tuple[str, int, int]]]] = deque()
         # Runner-side request state: req_id -> [seq_len, num_computed] as the
@@ -472,13 +475,21 @@ class PipelinedEngine:
             prompt_logprobs_dict={},
             pooler_output=[],
         )
-        model_runner_output.sampled_aux = {
-            req_id: {"score": np.array([*tokens, -1], dtype=np.float32)[:, None]}
-            for req_id, tokens in zip(req_ids, sampled_token_ids)
-        }
+        if self.sampled_aux:
+            model_runner_output.aux_output_connector_output = {
+                req_id: AuxRequestOutput(
+                    0,
+                    sampled={
+                        "score": np.array([*tokens, -1], dtype=np.float32)[:, None]
+                    },
+                )
+                for req_id, tokens in zip(req_ids, sampled_token_ids)
+            }
         results = self.scheduler.update_from_output(
             scheduler_output, model_runner_output
         )
+        if not self.sampled_aux:
+            return
         for result in results.values():
             for output in result.outputs:
                 if output.new_token_ids:
@@ -642,6 +653,7 @@ def test_kv_pressure_preemption_with_inflight_output(num_spec: int):
         # Deterministically vary spec acceptance so stale outputs carry
         # nonzero rejection counts.
         accept_drafts=lambda step, req_id, n: (step + int(req_id)) % (n + 1),
+        sampled_aux=True,
     )
     engine.run(before_step=add_requests)
 
@@ -708,6 +720,7 @@ def test_reset_prefix_cache_with_inflight_output_under_kv_pressure(pp_size: int)
         scheduler,
         queue_size=pp_size + 1,
         accept_drafts=lambda step, req_id, n: (step + int(req_id)) % (n + 1),
+        sampled_aux=True,
     )
     engine.run(before_step=before_step)
 

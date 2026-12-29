@@ -3027,7 +3027,7 @@ class Scheduler(SchedulerInterface):
                         sampled_aux=model_runner_output.accepted_aux(
                             req_id, len(new_token_ids)
                         )
-                        if model_runner_output.sampled_aux
+                        if model_runner_output.aux_output_connector_output
                         else None,
                     )
                 )

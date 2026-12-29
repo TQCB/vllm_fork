@@ -358,7 +358,6 @@ class ModelRunnerOutput:
 
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
     aux_dropped_objects: list[str] | None = None
-    sampled_aux: dict[str, dict[str, np.ndarray]] | None = None
 
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
@@ -367,9 +366,12 @@ class ModelRunnerOutput:
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
     def accepted_aux(self, req_id: str, count: int) -> dict[str, np.ndarray] | None:
-        if not count or not self.sampled_aux or req_id not in self.sampled_aux:
+        if not count or not self.aux_output_connector_output:
             return None
-        fields = self.sampled_aux[req_id]
+        output = self.aux_output_connector_output.get(req_id)
+        if output is None or output.sampled is None:
+            return None
+        fields = output.sampled
         assert all(len(rows) >= count for rows in fields.values())
         return {name: rows[:count] for name, rows in fields.items()}
 

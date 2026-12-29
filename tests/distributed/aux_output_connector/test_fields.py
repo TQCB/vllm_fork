@@ -25,11 +25,12 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.distributed.aux_output_connector.fields import (
     FIELD_BINDERS,
     HIDDEN_STATES,
-    SAMPLED_FIELD_BINDERS,
     TOPK_LOGPROBS,
     TOPK_TOKEN_IDS,
     AuxFieldCapturer,
     FieldCaptureContext,
+    FieldSpec,
+    ModelField,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
@@ -39,12 +40,18 @@ from vllm.distributed.aux_output_connector.object_store import (
     read_aux_tensors_batch,
     verify_aux_rows,
 )
-from vllm.distributed.aux_output_connector.sampled import SampledFields
+from vllm.distributed.aux_output_connector.params import prepare_object_request
+from vllm.distributed.aux_output_connector.sampled import get_sampled_aux_indices
 from vllm.distributed.aux_output_connector.worker import (
     ObjectAuxOutputWorkerConnector,
     configure_hidden_state_layers,
+    get_aux_output_connector,
 )
+from vllm.exceptions import VLLMValidationError
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.models.interfaces import SupportsEagle3
+from vllm.sampling_params import SamplingParams
+from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -986,33 +993,137 @@ def test_window_skips_head_rows_before_topk(dist_init, window):
         worker.close()
 
 
-def test_sampled_fields_follow_logits_not_prompt_or_rejected_drafts(monkeypatch):
-    def snapshot(n, ctx):
-        assert n == 4
-        return {"score": ctx.hidden_states[:, :1]}, {}
+class _IntermediateModel(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        intermediate = x * 2 + 1
+        self.outputs = {}
+        for name, index in get_sampled_aux_indices().items():
+            if name == "packed":
+                self.outputs[name] = intermediate.sum(-1, keepdim=True)
+            elif name == "selected":
+                self.outputs[name] = intermediate[index].sum(-1, keepdim=True)
+            elif name == "routes":
+                self.outputs[name] = intermediate[index, None, :].to(torch.int32)
+        return -intermediate
 
-    monkeypatch.setitem(SAMPLED_FIELD_BINDERS, "score", lambda model, config: snapshot)
+    def gather_aux_outputs(self) -> dict[str, torch.Tensor]:
+        outputs, self.outputs = self.outputs, {}
+        return outputs
+
+
+def test_sampled_model_and_binder_fields_share_inline_delivery(monkeypatch):
+    def snapshot(n, ctx):
+        assert n == 1
+        return {"final": ctx.hidden_states[:, 0]}, {}
+
+    monkeypatch.setitem(
+        FIELD_BINDERS, "final", FieldSpec(lambda m, c: snapshot, sampled=True)
+    )
+    monkeypatch.setitem(FIELD_BINDERS, "packed", ModelField())
+    for name in ("selected", "routes"):
+        monkeypatch.setitem(FIELD_BINDERS, name, ModelField("selected"))
     batch = InputBatch.make_dummy(
         4, 16, InputBuffers(4, 16, torch.device("cpu")), is_prefill=True
     )
     first, off, partial, last = batch.req_ids
     batch.prefill_len_np[2] = 8
+    batch.num_tokens_after_padding = 18
     batch.logits_indices = torch.tensor([3, 7, 11, 13, 14, 15])
     batch.cu_num_logits_np = np.array([0, 1, 2, 3, 6])
-    fields = SampledFields()
-    hidden = torch.arange(32, dtype=torch.float32).reshape(16, 2)
-    assert fields.capture(batch, hidden) is None
-    config = create_test_vllm_config()
-    for req_id in (last, partial, first):
-        fields.add_request(req_id, ["score"], torch.nn.Identity(), config)
-    pending = fields.capture(batch, hidden)
-    assert pending is not None
-    copied = pending.copy_to_cpu()
+    config = create_test_vllm_config(model_config_kwargs={"enforce_eager": True})
+    model = _IntermediateModel()
+    worker = get_aux_output_connector(model, config)
+    worker.initialize_output_storage(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    worker.begin_step(None)
+    assert worker.prepare_output(batch) is None
+    worker.add_sampled_request(last, ["packed", "selected", "routes"])
+    worker.add_sampled_request(partial, ["packed", "selected"])
+    worker.add_sampled_request(first, ["packed", "selected", "final"])
+    x = torch.arange(36, dtype=torch.float16).reshape(18, 2)
+
+    def step():
+        worker.begin_step(None)
+        selection = worker.prepare_sampled_rows(batch)
+        with set_forward_context(None, config, num_tokens=18):
+            selection.set_forward_context()
+            hidden = model(x)
+            assert len(model.outputs["packed"]) == 18
+            assert len(model.outputs["selected"]) == 4
+        pending = worker.prepare_output(
+            batch, FieldCaptureContext(hidden_states=hidden)
+        )
+        assert pending is not None
+        assert not model.outputs
+        pending.enqueue_cpu_copy(np.array([1, 1, 0, 2]), np.array([0, 0, 0, 1]))
+        return pending.process_output()
+
+    copied = step()
     assert set(copied) == {first, last}
-    output = ModelRunnerOutput(req_ids=batch.req_ids, sampled_aux=copied)
+    assert copied[last].sampled is not None
+    assert len(copied[last].sampled["selected"]) == 2
+    x.zero_()
+    for _ in range(config.max_concurrent_batches):
+        step()
+    output = ModelRunnerOutput(
+        req_ids=batch.req_ids, aux_output_connector_output=copied
+    )
     assert output.accepted_aux(off, 1) is None
     assert output.accepted_aux(last, 0) is None
     a, b = output.accepted_aux(first, 1), output.accepted_aux(last, 2)
     assert a is not None and b is not None
-    np.testing.assert_array_equal(a["score"], [[6]])
-    np.testing.assert_array_equal(b["score"], [[26], [28]])
+    assert set(a) == {"packed", "selected", "final"}
+    assert set(b) == {"packed", "selected", "routes"}
+    for name in ("packed", "selected"):
+        assert a[name].dtype == np.float16
+        np.testing.assert_array_equal(a[name], [[28]])
+        np.testing.assert_array_equal(b[name], [[108], [116]])
+    np.testing.assert_array_equal(a["final"], [-13])
+    assert b["routes"].dtype == np.int32
+    np.testing.assert_array_equal(b["routes"], [[[53, 55]], [[57, 59]]])
+    worker.close()
+
+
+def test_sampled_model_layout_is_not_inferred_from_shape(monkeypatch):
+    monkeypatch.setitem(FIELD_BINDERS, "selected", ModelField("packed"))
+    config = create_test_vllm_config(model_config_kwargs={"enforce_eager": True})
+    model = _IntermediateModel()
+    worker = get_aux_output_connector(model, config)
+    batch = InputBatch.make_dummy(1, 4, InputBuffers(1, 4, torch.device("cpu")))
+    worker.add_sampled_request(batch.req_ids[0], ["selected"])
+    selection = worker.prepare_sampled_rows(batch)
+    with set_forward_context(None, config, num_tokens=4):
+        selection.set_forward_context()
+        hidden = model(torch.ones(4, 2))
+    with pytest.raises(ValueError, match="expected 4 packed rows"):
+        worker.prepare_output(batch, FieldCaptureContext(hidden_states=hidden))
+    worker.close()
+
+
+@pytest.mark.parametrize(
+    "names, error",
+    [
+        ([HIDDEN_STATES], "registered"),
+        (["norm", "norm"], "unique"),
+        (["norm"], "enforce_eager"),
+    ],
+)
+def test_sampled_model_rejects_unavailable_fields_and_graph_replay(
+    monkeypatch, names, error
+):
+    monkeypatch.setitem(FIELD_BINDERS, "norm", ModelField())
+    request = EngineCoreRequest(
+        request_id="r",
+        prompt_token_ids=[1],
+        mm_features=None,
+        sampling_params=SamplingParams(sampled_aux_fields=names),
+        pooling_params=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    config = create_test_vllm_config(model_config_kwargs={"enforce_eager": False})
+    with pytest.raises(VLLMValidationError, match=error):
+        prepare_object_request(config, request)

@@ -234,7 +234,8 @@ class AuxOutputConnectorMetadata:
 @dataclass(slots=True)
 class AuxRequestOutput:
     token_start: int
-    rows: np.ndarray
+    rows: np.ndarray | None = None
+    sampled: dict[str, np.ndarray] | None = None
 
 
 class AuxOutputSchedulerConnector(ABC):
@@ -506,6 +507,7 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             f"auxiliary output worker output is missing {request_id}"
         )
         request_output = output[request_id]
+        assert request_output.rows is not None
         token_end = request.num_tokens - 1
         local_end = token_end - request_output.token_start
         if local_end < 0:

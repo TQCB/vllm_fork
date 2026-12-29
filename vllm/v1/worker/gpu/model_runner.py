@@ -42,7 +42,6 @@ from vllm.compilation.wrapper import (
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
-from vllm.distributed.aux_output_connector.sampled import SampledFields
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     attach_aux_output_connector,
@@ -227,8 +226,6 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
-    sampled_fields: SampledFields | None = None
-
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -1351,8 +1348,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
-        if self.sampled_fields is not None:
-            self.sampled_fields.requests.pop(req_id, None)
+        if self.aux_output_connector is not None:
+            self.aux_output_connector.sampled_requests.pop(req_id, None)
         self.draft_tokens_handler.discard(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -1448,11 +1445,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert self.sampler is not None
                 self.sampler.add_request(req_index, new_req_data.sampling_params)
                 if names := new_req_data.sampling_params.sampled_aux_fields:
-                    if self.sampled_fields is None:
-                        self.sampled_fields = SampledFields()
-                    self.sampled_fields.add_request(
-                        req_id, names, self.model, self.vllm_config
-                    )
+                    connector = attach_aux_output_connector(self, sampled=True)
+                    assert connector is not None
+                    connector.add_sampled_request(req_id, names)
                 assert self.prompt_logprobs_worker is not None
                 self.prompt_logprobs_worker.add_request(
                     req_id, req_index, new_req_data.sampling_params
@@ -2309,7 +2304,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
-        # Run model.
+        connector = self.aux_output_connector
+        sampled_rows = None
+        if not dummy_run and connector is not None and connector.sampled_requests:
+            sampled_rows = connector.prepare_sampled_rows(input_batch)
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
@@ -2342,6 +2340,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
                 ),
             ):
+                if sampled_rows is not None:
+                    sampled_rows.set_forward_context()
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
                 )
@@ -2536,9 +2536,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_stream=self.output_copy_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
-            sampled_fields=self.sampled_fields.capture(input_batch, hidden_states)
-            if self.sampled_fields is not None and self.sampled_fields.requests
-            else None,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
