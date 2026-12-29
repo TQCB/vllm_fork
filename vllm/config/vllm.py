@@ -1443,7 +1443,22 @@ class VllmConfig:
             and not self.model_config.is_moe
         ):
             raise ValueError("AuxOutput Connector only supports MoE models.")
-        if not self.cache_config.enable_prefix_caching:
+        if self.aux_output_config.inline_fields:
+            if self.is_mm_encoder_only:
+                raise ValueError("inline_fields do not support encoder-only runners")
+            if (
+                self.aux_output_config.uses_storage
+                or not current_platform.is_cuda_alike()
+                or self.model_config.is_diffusion
+                or self.parallel_config.pipeline_parallel_size > 1
+                or self.parallel_config.use_ubatching
+                or self.cache_config.kv_sharing_fast_prefill
+            ):
+                raise ValueError(
+                    "inline_fields require autoregressive GPU execution "
+                    "without PP, microbatching or KV-sharing fast prefill"
+                )
+        elif not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
         if (
             self.speculative_config is not None

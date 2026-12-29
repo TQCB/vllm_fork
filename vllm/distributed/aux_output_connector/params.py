@@ -38,6 +38,8 @@ def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) 
     Prompt block hashes a frontend computed carry the client's salt, so the
     engine hashes the prompt itself."""
     config = vllm_config.aux_output_config
+    if config.inline_fields and request.resumable:
+        raise VLLMValidationError("inline_fields do not support streaming input")
     params = request.sampling_params
     key_prefix = config.object_key_prefix
     if key_prefix is None or not config.enabled or params is None:

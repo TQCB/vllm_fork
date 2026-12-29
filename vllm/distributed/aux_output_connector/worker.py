@@ -253,7 +253,7 @@ class _WorkerRequestState:
 
 @dataclass(slots=True)
 class PendingAuxOutput:
-    """Own one step's R3 snapshot until its asynchronous copy is consumed."""
+    """Own one step's auxiliary snapshots until its asynchronous copy is consumed."""
 
     connector: AuxOutputWorkerConnector
     request_ids: list[str]
@@ -273,6 +273,7 @@ class PendingAuxOutput:
     # Object delivery: the run each request's rows go to.
     runs: dict[str, _ObjectRun] = field(default_factory=dict)
     copy_slices: list[slice] | None = None
+    inline_starts_gpu: torch.Tensor | None = None
 
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
@@ -283,6 +284,10 @@ class PendingAuxOutput:
         if self.copy_slices == []:
             return
         slot = self.connector._next_d2h_slot()
+        if self.inline_starts_gpu is not None:
+            self.token_starts = self.connector._copy_to_pinned_cpu(
+                self.inline_starts_gpu, "", slot
+            )
         if self.routed_experts_gpu is not None:
             self.routed_experts = self.connector._copy_to_pinned_cpu(
                 self.routed_experts_gpu, "routed_experts", slot
@@ -297,6 +302,19 @@ class PendingAuxOutput:
             )
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
+        if self.inline_starts_gpu is not None:
+            # Output spans can outlive reuse of the pinned ring slot.
+            return {
+                req_id: AuxRequestOutput(
+                    start,
+                    fields={
+                        name: rows[kept].copy()
+                        for name, rows in self.field_arrays.items()
+                    },
+                )
+                for req_id, start, _, _, kept in self.kept_slices()
+                if kept.start < kept.stop
+            }
         return self.connector.process_output(self)
 
     def take_dropped_objects(self) -> list[str] | None:
@@ -359,6 +377,7 @@ class AuxOutputWorkerConnector(ABC):
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
     _uses_aux_hidden_states: bool = False
+    _inline_fields: bool = False
 
     def __init__(
         self,
@@ -369,6 +388,7 @@ class AuxOutputWorkerConnector(ABC):
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         aux_cfg = vllm_config.aux_output_config
         self._model = model
+        self._inline_fields = bool(aux_cfg.inline_fields)
         self._capturer: RoutedExpertsCapturer | None = None
         if aux_cfg.enable_return_routed_experts:
             capturer = RoutedExpertsCapturer(
@@ -390,9 +410,6 @@ class AuxOutputWorkerConnector(ABC):
                 spec_config=getattr(vllm_config, "speculative_config", None),
             )
             self._uses_aux_hidden_states = True
-        # Field binders are bound on the owning output rank in
-        # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
-        # free of capture hooks.
         self._field_capturer = None
         self._vllm_config = vllm_config
         self._generation = 0
@@ -491,14 +508,36 @@ class AuxOutputWorkerConnector(ABC):
         binders (such as vocab-parallel `topk_logprobs`) run in lockstep;
         non-owning TP ranks drop their local results and return `None`.
         """
-        if self._step_metadata is None or (
-            not self._owns_output() and self._field_capturer is None
+        if self._inline_fields and self._field_capturer is None:
+            return None
+        if not self._inline_fields and (
+            self._step_metadata is None
+            or (not self._owns_output() and self._field_capturer is None)
         ):
             return None
 
         request_ids = list(input_batch.req_ids)
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
+        if self._inline_fields:
+            assert self._field_capturer is not None
+            # CPU counts can still include rejected drafts from an in-flight step.
+            n = len(request_ids)
+            starts = (
+                input_batch.seq_lens[:n] - input_batch.query_start_loc[: n + 1].diff()
+            )
+            return PendingAuxOutput(
+                connector=self,
+                request_ids=request_ids,
+                token_starts=input_batch.num_computed_tokens_np,
+                query_start_loc=query_start_loc,
+                inline_starts_gpu=starts,
+                field_tensors_gpu=self._field_capturer.snapshot_inline(
+                    num_rows,
+                    input_batch.num_tokens_after_padding,
+                    capture_ctx or FieldCaptureContext(),
+                ),
+            )
         slices = self._capture_slices(input_batch)
         capture_ctx = replace(capture_ctx or FieldCaptureContext(), row_slices=slices)
         field_tensors_gpu: dict[str, torch.Tensor] = {}
@@ -596,8 +635,16 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Create the output data plane once the KV cache layout is resolved."""
-        # Every TP rank participates in capture collectives, but only the
-        # executor output rank owns the auxiliary output data plane.
+        if self._inline_fields:
+            owner = (
+                self._vllm_config.parallel_config.tensor_parallel_size == 1
+                or get_tp_group().is_first_rank
+            )
+            capturer = AuxFieldCapturer(
+                self._model, self._vllm_config, is_output_rank=owner
+            )
+            self._field_capturer = capturer if owner else None
+            return
         if not get_tp_group().is_first_rank:
             return
 

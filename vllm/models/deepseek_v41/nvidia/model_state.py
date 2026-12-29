@@ -282,7 +282,6 @@ class DeepseekV41ModelState(DefaultModelState):
                     "PCP replay requires window >= 2 * PCP size so each trimmed "
                     "request is represented on every rank."
                 )
-            # Requests whose every prompt row is read (prompt logprobs) never trim.
             self._keeps_rows_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
             self._dropped_before = UvaBufferPool(max_local_reqs + 1, torch.int32)
             self._kv_floor = UvaBufferPool(max_local_reqs, torch.int32)
@@ -344,13 +343,18 @@ class DeepseekV41ModelState(DefaultModelState):
         self._replay_start_np[req_index] = new_req_data.replay_start
         if self.decoder_replay_layers is not None:
             params = new_req_data.sampling_params
+            aux = self.vllm_config.aux_output_config
             self._keeps_rows_np[req_index] = (
-                params is not None
-                and (
-                    params.prompt_logprobs is not None
-                    or params.prompt_logprob_token_ids is not None
+                aux.enable_return_routed_experts
+                or bool(aux.inline_fields)
+                or (
+                    params is not None
+                    and (
+                        params.prompt_logprobs is not None
+                        or params.prompt_logprob_token_ids is not None
+                    )
                 )
-            ) or self.vllm_config.aux_output_config.enable_return_routed_experts
+            )
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState

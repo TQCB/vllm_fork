@@ -186,6 +186,92 @@ ROCm gfx10xx previously matched the shared capability-10 check intended for NVID
 
 If you already set explicit prefill/decode grids, an unset `max_decode_cudagraph_capture_tokens` no longer supplies the former 8192-token budget on gfx10xx; set it to `8192` to preserve that bound.
 
+## Inline auxiliary tensors
+
+Use the Python API to return named tensors directly, without an object store:
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="facebook/opt-125m",
+    aux_output_config={"inline_fields": ["hidden_states"]},
+)
+requests = llm.generate(["Hello", "Good morning"], SamplingParams(max_tokens=4))
+request = requests[0]
+completion = request.outputs[0]
+first_prediction = len(request.prompt_token_ids) - 1
+prediction_rows = {
+    span.start + i - first_prediction: row
+    for span in completion.aux_outputs["hidden_states"]
+    for i, row in enumerate(span.rows)
+    if span.start + i >= first_prediction
+}
+```
+
+The engine captures all configured fields for **every request**. Filter on the
+consumer side as above. Each span starts at a zero-based absolute input position.
+For prompt `[a, b]` and output `[c, d]`, positions 0, 1 and 2 represent `a`, `b`
+and `c`. Rows 1 and 2 predict `c` and `d`; there is no forward pass for `d`.
+Cache hits leave gaps. Recomputed positions appear only once, so use `start`
+rather than assuming spans arrive in position order.
+
+Partial prefills wait for the next emitted chunk. Delta outputs carry new spans;
+cumulative and final outputs include all spans so far. Large tensors increase
+copy, transport and buffering costs. Leaving `inline_fields` empty disables this
+path and leaves `aux_outputs` unset.
+
+### Model fields and graph replay
+
+Registered binders such as `hidden_states` run after the forward pass, including
+on graph replay. Other names come from `model.gather_aux_outputs()`. For eager
+execution only (`enforce_eager=True`), it can return tensors with exactly one
+row per packed forward input, including padding.
+
+For graph execution, declare persistent fields and allocate their full buffers
+before capture. For example, add the following to a model and call
+`save_score(intermediate)` in its forward pass on every step:
+
+```python
+persistent_aux_output_fields = {"score"}
+replicated_aux_output_fields = {"score"}
+
+
+def init_score(self, vllm_config, device):
+    capacity = vllm_config.scheduler_config.max_num_batched_tokens
+    self.register_buffer("score", torch.empty(capacity, device=device), persistent=False)
+
+
+def save_score(self, intermediate: torch.Tensor) -> None:
+    self.score[: intermediate.shape[0]].copy_(intermediate.float().mean(dim=-1))
+
+
+def gather_aux_outputs(self) -> dict[str, torch.Tensor]:
+    return {"score": self.score}
+```
+
+Call `init_score` during construction and include `"score"` in `inline_fields`.
+The hook must expose the same storage at initialization and after every step.
+Graph replay repeats device operations, not Python assignments. Overwrite the
+entire packed prefix in place for every capture size and eager fallback. The
+connector checks storage and capacity, not whether the plugin wrote new values.
+It snapshots real rows before reuse, drops rejected drafts, preserves trailing
+dimensions and NumPy-compatible dtypes, and converts bfloat16 to float32.
+
+### Tensor parallelism
+
+Only declare `replicated_aux_output_fields` for complete values available on
+every tensor-parallel rank. Only rank zero reads the hook and copies rows to
+the host. The hook must not run collectives. A custom inline binder needs
+`FieldSpec(bind, tp_replicated=True)` and must also be local. The connector
+cannot infer whether values are sharded or identical from their shapes.
+
+This mode requires a CUDA or ROCm generation runner, not an encoder-only
+runner. It excludes pipeline and prefill context parallelism, microbatching,
+fast KV-sharing prefill, adaptive verification and resumable input. It does not
+combine with routed-expert capture or object delivery (including top-k logprobs).
+It does not extend HTTP response schemas.
+
 ## Compatibility Guarantee
 
 vLLM guarantees the interface of documented plugins, such as `ModelRegistry.register_model`, will always be available for plugins to register models. However, it is the responsibility of plugin developers to ensure their plugins are compatible with the version of vLLM they are targeting. For example, `"vllm_add_dummy_model.my_llava:MyLlava"` should be compatible with the version of vLLM that the plugin targets.

@@ -2923,9 +2923,12 @@ class Scheduler(SchedulerInterface):
             should_emit_output = bool(
                 new_token_ids or pooler_output is not None or stopped
             )
-            if self.aux_output_connector is not None and should_emit_output:
-                routed_experts = self.aux_output_connector.take_output(
-                    request, model_runner_output.aux_output_connector_output
+            aux_outputs = None
+            if self.aux_output_connector is not None:
+                routed_experts, aux_outputs = self.aux_output_connector.process_step(
+                    request,
+                    model_runner_output.aux_output_connector_output,
+                    emit=should_emit_output,
                 )
             if should_emit_output:
                 prefill_stats = request.take_prefill_stats()
@@ -3024,6 +3027,7 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
+                        aux_outputs=aux_outputs,
                     )
                 )
             else:

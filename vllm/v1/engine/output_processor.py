@@ -14,6 +14,7 @@ import torch
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
     STREAM_FINISHED,
+    AuxOutputSpan,
     CompletionOutput,
     PoolingOutput,
     PoolingRequestOutput,
@@ -183,6 +184,8 @@ class StreamingUpdate:
 
 
 class RequestState:
+    aux_outputs: dict[str, list[AuxOutputSpan]] | None = None
+
     def __init__(
         self,
         request_id: str,
@@ -241,7 +244,6 @@ class RequestState:
             RequestStateStats(arrival_time=arrival_time) if collect_stats else None
         )
 
-        # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
         self.aux_objects: list[tuple[str, int, int]] | None = None
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
@@ -553,7 +555,12 @@ class RequestState:
             if delta:
                 self.sampling_mask_chunks.clear()
 
-        # Concatenate routed experts on finish
+        aux_outputs = self.aux_outputs
+        if delta:
+            self.aux_outputs = None
+        elif aux_outputs and not finished:
+            aux_outputs = {name: spans.copy() for name, spans in aux_outputs.items()}
+
         routed_experts = None
         if finished and self.routed_experts_chunks:
             routed_experts = np.concatenate(self.routed_experts_chunks, axis=0)
@@ -564,6 +571,7 @@ class RequestState:
             token_ids=token_ids,
             routed_experts=routed_experts,
             aux_objects=self.aux_objects,
+            aux_outputs=aux_outputs,
             sampling_mask=sampling_mask,
             logprobs=logprobs,
             cumulative_logprob=self.logprobs_processor.cumulative_logprob,
@@ -879,6 +887,23 @@ class OutputProcessor:
                         req_state, engine_core_output, num_prev_tokens
                     )
 
+                if engine_core_output.aux_outputs:
+                    if req_state.aux_outputs is None:
+                        req_state.aux_outputs = {}
+                    end = (
+                        req_state.prompt_len
+                        + req_state.detokenizer.num_output_tokens()
+                        - 1
+                    )
+                    for name, spans in engine_core_output.aux_outputs.items():
+                        for span in spans:
+                            if stop_string:
+                                if span.start >= end:
+                                    continue
+                                span = AuxOutputSpan(
+                                    span.start, span.rows[: end - span.start]
+                                )
+                            req_state.aux_outputs.setdefault(name, []).append(span)
                 if engine_core_output.new_sampling_mask is not None:
                     req_state.sampling_mask_chunks.append(
                         engine_core_output.new_sampling_mask

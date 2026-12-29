@@ -16,6 +16,9 @@ class AuxOutputConfig:
     enable_return_routed_experts: bool = False
     """Capture and return routed-experts auxiliary outputs."""
 
+    inline_fields: list[str] = Field(default_factory=list)
+    """Named tensors returned for every computed position, without a row store."""
+
     compact_layers: bool = False
     """Give the layer axis only the layer visits that route tokens (the MoE
     layers), in layer-visit order, instead of every decoder layer visit."""
@@ -56,6 +59,15 @@ class AuxOutputConfig:
 
     @model_validator(mode="after")
     def _check_object_key_prefix(self) -> Self:
+        if self.inline_fields:
+            if len(set(self.inline_fields)) != len(self.inline_fields) or not all(
+                self.inline_fields
+            ):
+                raise ValueError("inline_fields must contain unique non-empty names")
+            if self.uses_storage or self.object_key_prefix is not None:
+                raise ValueError(
+                    "inline_fields exclude routed experts and object delivery"
+                )
         layers = self.hidden_state_layer_ids
         if layers is not None:
             nonneg = [i for i in layers if i >= 0]
@@ -100,6 +112,10 @@ class AuxOutputConfig:
     @property
     def enabled(self) -> bool:
         """Whether any execution auxiliary output is enabled."""
+        return self.uses_storage or bool(self.inline_fields)
+
+    @property
+    def uses_storage(self) -> bool:
         return self.enable_return_routed_experts or bool(self.aux_fields)
 
     def compile_factors(self) -> CompileFactors:

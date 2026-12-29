@@ -25,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
 )
+from vllm.outputs import AuxOutputSpan
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
@@ -188,8 +189,8 @@ def _cpu_tier_tokens(
 def create_aux_output_scheduler_connector(
     vllm_config: VllmConfig, kv_cache_manager: KVCacheManager
 ) -> AuxOutputSchedulerConnector:
-    """The scheduler connector of the instance's delivery: objects when
-    `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
+    if vllm_config.aux_output_config.inline_fields:
+        return _InlineFieldsConnector()
     key_prefix = vllm_config.aux_output_config.object_key_prefix
     if key_prefix is not None:
         return ObjectAuxOutputSchedulerConnector(kv_cache_manager, key_prefix)
@@ -234,14 +235,121 @@ class AuxOutputConnectorMetadata:
 @dataclass(slots=True)
 class AuxRequestOutput:
     token_start: int
-    rows: np.ndarray
+    rows: np.ndarray | None = None
+    fields: dict[str, np.ndarray] | None = None
+
+
+@dataclass(slots=True)
+class InlineRows:
+    """Keep coverage across preemptions, but payloads only until the next emission."""
+
+    covered: list[tuple[int, int]] = field(default_factory=list)
+    pending: dict[str, list[AuxOutputSpan]] = field(default_factory=dict)
+
+    def append(self, start: int, fields: dict[str, np.ndarray], limit: int) -> None:
+        end = min(start + len(next(iter(fields.values()))), limit)
+        if end <= start:
+            return
+        # A resumed request can recompute a previously cached gap before
+        # overlapping positions that were already delivered.
+        cursor = start
+        origin = start
+        merged = []
+        for lo, hi in self.covered:
+            if cursor < min(lo, end):
+                self._append_slice(fields, origin, cursor, min(lo, end))
+            cursor = max(cursor, hi)
+            if hi < start or lo > end:
+                merged.append((lo, hi))
+            else:
+                start, end = min(start, lo), max(end, hi)
+        if cursor < end:
+            self._append_slice(fields, origin, cursor, end)
+        self.covered = sorted([*merged, (start, end)])
+
+    def _append_slice(
+        self, fields: dict[str, np.ndarray], origin: int, lo: int, hi: int
+    ) -> None:
+        for name, rows in fields.items():
+            self.pending.setdefault(name, []).append(
+                AuxOutputSpan(lo, rows[lo - origin : hi - origin])
+            )
+
+    def take(self) -> dict[str, list[AuxOutputSpan]] | None:
+        pending, self.pending = self.pending, {}
+        return pending or None
 
 
 class AuxOutputSchedulerConnector(ABC):
-    """Build worker metadata without owning auxiliary output payloads or stores.
-    An instance delivers every request's rows one way, chosen at construction
-    by `create_aux_output_scheduler_connector`."""
+    """Cache-independent delivery needs no metadata or limits on KV hits."""
 
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput, requests: dict[str, Request]
+    ) -> AuxOutputConnectorMetadata | None:
+        return None
+
+    def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
+        return None
+
+    def max_cache_hit(self, request: Request) -> int | None:
+        return None
+
+    def cap_external_hit(
+        self, request: Request, num_local: int, num_external: int
+    ) -> int:
+        return num_external
+
+    def request_loading(self, request: Request, num_tokens: int) -> None:
+        return None
+
+    def objects_dropped(self, keys: list[str] | None) -> None:
+        return None
+
+    def loads_failed(self, request_ids: set[str]) -> None:
+        return None
+
+    def reset(self, *, clear_dropped: bool = True) -> None:
+        return None
+
+    @abstractmethod
+    def process_step(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+        *,
+        emit: bool,
+    ) -> tuple[np.ndarray | None, dict[str, list[AuxOutputSpan]] | None]:
+        """Consume even partial prefills before terminal cleanup."""
+
+    @abstractmethod
+    def request_finished(self, request: Request) -> None:
+        """Called on both preemption and terminal cleanup."""
+
+
+class _InlineFieldsConnector(AuxOutputSchedulerConnector):
+    def __init__(self) -> None:
+        self._requests: dict[str, InlineRows] = defaultdict(InlineRows)
+
+    def process_step(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+        *,
+        emit: bool,
+    ) -> tuple[None, dict[str, list[AuxOutputSpan]] | None]:
+        rid = request.request_id
+        result = output.get(rid) if output else None
+        assert result is not None and result.fields, f"missing inline fields for {rid}"
+        rows = self._requests[rid]
+        rows.append(result.token_start, result.fields, request.num_tokens - 1)
+        return None, rows.take() if emit else None
+
+    def request_finished(self, request: Request) -> None:
+        if request.is_finished():
+            self._requests.pop(request.request_id, None)
+
+
+class _CachedAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     def __init__(self, kv_cache_manager: KVCacheManager) -> None:
         # Terminal events are delivered with the next connector metadata.
         self._finished_requests: dict[str, PackedBlockHashes | None] = {}
@@ -260,30 +368,14 @@ class AuxOutputSchedulerConnector(ABC):
         self._block_size = kv_cache_manager.group_block_sizes[self._group_id]
         self._hash_block_size = kv_cache_manager.hash_block_size
 
-    @abstractmethod
-    def build_connector_meta(
+    def process_step(
         self,
-        scheduler_output: SchedulerOutput,
-        requests: dict[str, Request],
-    ) -> AuxOutputConnectorMetadata:
-        """Build one step's incremental worker metadata."""
-
-    def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
-        """Metadata that hands the worker the writes due when the engine
-        pauses, which no step would send before it resumes. `None` for inline
-        rows."""
-        return None
-
-    @abstractmethod
-    def max_cache_hit(self, request: Request) -> int: ...
-
-    @abstractmethod
-    def cap_external_hit(
-        self, request: Request, num_local: int, num_external: int
-    ) -> int: ...
-
-    @abstractmethod
-    def request_loading(self, request: Request, num_tokens: int) -> None: ...
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+        *,
+        emit: bool,
+    ) -> tuple[np.ndarray | None, None]:
+        return self.take_output(request, output) if emit else None, None
 
     @abstractmethod
     def take_output(
@@ -292,19 +384,6 @@ class AuxOutputSchedulerConnector(ABC):
         output: dict[str, AuxRequestOutput] | None,
     ) -> np.ndarray | None:
         """Return the accepted R3 rows for one scheduled request."""
-
-    @abstractmethod
-    def request_finished(self, request: Request) -> None:
-        """Queue a request's terminal event."""
-
-    @abstractmethod
-    def objects_dropped(self, keys: list[str] | None) -> None:
-        """Note the objects the writer dropped."""
-
-    @abstractmethod
-    def loads_failed(self, request_ids: set[str]) -> None:
-        """Note the requests about to end with an error because KV they hold
-        failed to load."""
 
     def reset(self, *, clear_dropped: bool = True) -> None:
         """Start a new auxiliary output namespace after a prefix-cache reset."""
@@ -345,7 +424,7 @@ class AuxOutputSchedulerConnector(ABC):
         )
 
 
-class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
+class InlineAuxOutputSchedulerConnector(_CachedAuxOutputSchedulerConnector):
     """Return rows inline, retained alongside the GPU prefix cache."""
 
     def __init__(
@@ -506,6 +585,7 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             f"auxiliary output worker output is missing {request_id}"
         )
         request_output = output[request_id]
+        assert request_output.rows is not None
         token_end = request.num_tokens - 1
         local_end = token_end - request_output.token_start
         if local_end < 0:
@@ -603,7 +683,7 @@ class _ObjectRequest:
     listing: list[AuxObject] = field(default_factory=list)
 
 
-class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
+class ObjectAuxOutputSchedulerConnector(_CachedAuxOutputSchedulerConnector):
     """Deliver every request's rows as shared objects, keyed
     `<key_prefix>/<salt dir>/<block hash>` with the key directory of its client
     cache salt (`aux_salt_dir`), and list them in its final output."""

@@ -6,7 +6,8 @@ from typing import Any
 
 import pytest
 
-from vllm.config import AuxOutputConfig, VllmConfig
+from tests.config_utils import create_test_vllm_config
+from vllm.config import AuxOutputConfig, MultiModalConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.distributed.aux_output_connector.connector import object_put_timeout_s
 from vllm.engine.arg_utils import EngineArgs
@@ -160,6 +161,14 @@ def test_aux_output_config_allows_decode_context_parallelism(dcp):
 )
 def test_aux_output_config_defers_attention_layout_to_kv_config(kwargs):
     VllmConfig._verify_aux_output_compatibility(_config(**kwargs))
+
+
+def test_inline_fields_reject_encoder_only_runner():
+    config = create_test_vllm_config()
+    config.model_config.multimodal_config = MultiModalConfig(mm_encoder_only=True)
+    config.aux_output_config = AuxOutputConfig(inline_fields=["hidden_states"])
+    with pytest.raises(ValueError, match="encoder-only"):
+        config._verify_aux_output_compatibility()
 
 
 def test_aux_output_guards_are_inactive_when_capture_is_disabled():

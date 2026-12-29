@@ -13,7 +13,8 @@ import pytest
 import torch
 from pydantic import TypeAdapter, ValidationError
 
-from tests.utils import large_gpu_mark
+from tests.config_utils import create_test_vllm_config
+from tests.utils import large_gpu_mark, multi_gpu_marks
 from tests.v1.sample.utils import (
     BatchLogprobsComposition,
     BatchLogprobsSpecType,
@@ -22,8 +23,13 @@ from tests.v1.sample.utils import (
     get_test_batch,
 )
 from vllm import SamplingParams, TokensPrompt
+from vllm.config import AuxOutputConfig
 from vllm.config.model import LogprobsMode
 from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.distributed.aux_output_connector.fields import (
+    AuxFieldCapturer,
+    FieldCaptureContext,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
@@ -2004,3 +2010,82 @@ def test_multimodal_oov_prompt_logprobs(vllm_runner, llava_oov_model_path: str) 
         assert entry is not None
         assert entry[image_token_id].logprob == -math.inf
         assert entry[image_token_id].rank == image_token_id + 1
+
+
+@pytest.mark.parametrize(
+    "eager,tp",
+    [(True, 1), (False, 1), pytest.param(False, 2, marks=multi_gpu_marks(num_gpus=2))],
+)
+def test_inline_fields_include_chunked_prompt(vllm_runner, eager, tp):
+    with vllm_runner(
+        "facebook/opt-125m",
+        enforce_eager=eager,
+        tensor_parallel_size=tp,
+        compilation_config={
+            "cudagraph_mode": "NONE" if eager else "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [1, 2],
+        },
+        max_num_seqs=2,
+        max_num_batched_tokens=8,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        aux_output_config={"inline_fields": ["hidden_states"]},
+    ) as runner:
+        params = SamplingParams(temperature=0, max_tokens=3, ignore_eos=True)
+        for request in runner.llm.generate(["Hello " * 20, "Hello"], params):
+            completion = request.outputs[0]
+            assert completion.aux_outputs is not None
+            spans = completion.aux_outputs["hidden_states"]
+            positions = [
+                span.start + i for span in spans for i in range(len(span.rows))
+            ]
+            assert positions == list(range(len(request.prompt_token_ids) + 2))
+            rows = np.concatenate([span.rows for span in spans])
+            assert rows.shape == (len(positions), 768)
+            assert np.isfinite(rows).all() and not np.array_equal(rows[-1], rows[-2])
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA graphs")
+def test_inline_fields_replay_persistent_buffer():
+    class Model(torch.nn.Module):
+        persistent_aux_output_fields = {"score"}
+
+        def __init__(self, capacity: int):
+            super().__init__()
+            self.score = torch.empty(capacity, device="cuda")
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.score[: len(x)].copy_(x + 1)
+            return -x
+
+        def gather_aux_outputs(self) -> dict[str, torch.Tensor]:
+            return {"score": self.score}
+
+    config = create_test_vllm_config()
+    config.aux_output_config = AuxOutputConfig(inline_fields=["score", "hidden_states"])
+    model = Model(config.scheduler_config.max_num_batched_tokens)
+    capturer = AuxFieldCapturer(model, config)
+    x = torch.zeros(8, device="cuda")
+    graphs = {}
+    for size in (8, 4):
+        model(x[:size])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            hidden = model(x[:size])
+        graphs[size] = graph, hidden
+    steps = [(4, 4), (8, 7), (8, 2), (6, 6), (4, 1), (8, 8)]
+    for value, (size, active) in enumerate(steps, start=1):
+        x.fill_(float("nan"))
+        x[:active].copy_(torch.arange(active, device=x.device) + 10 * value)
+        if size in graphs:
+            graph, hidden = graphs[size]
+            graph.replay()
+        else:
+            hidden = model(x[:size])
+        rows = capturer.snapshot_inline(
+            active, size, FieldCaptureContext(hidden_states=hidden)
+        )
+        model.score.zero_()
+        hidden.zero_()
+        torch.testing.assert_close(rows["score"], x[:active] + 1)
+        torch.testing.assert_close(rows["hidden_states"], -x[:active])

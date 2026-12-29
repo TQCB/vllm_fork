@@ -55,6 +55,14 @@ class WeightVersionSpan:
     end: int
 
 
+@dataclass(frozen=True, slots=True)
+class AuxOutputSpan:
+    """Rows for absolute input positions `[start, start + len(rows))`."""
+
+    start: int
+    rows: np.ndarray
+
+
 @dataclass
 class CompletionOutput:
     """The output data of one completion output of a request.
@@ -81,6 +89,7 @@ class CompletionOutput:
             single-sequence (`n == 1`) requests.
         weight_versions: Contiguous weight version spans over output-token indexes.
             Set on the final output only.
+        aux_outputs: Computed positions by field, excluding cache hits.
         aux_objects: With `AuxOutputConfig.object_key_prefix` set,
             `(key, start, end)`: positions `[start, end)` are the first rows of
             object `key`. Final output only.
@@ -100,6 +109,7 @@ class CompletionOutput:
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
     weight_versions: list[WeightVersionSpan] | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    aux_outputs: dict[str, list[AuxOutputSpan]] | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -251,6 +261,13 @@ class RequestOutput:
                         # Like finish_reason, spans come only with the terminal output.
                         completion.weight_versions = next_completion.weight_versions
                         completion.aux_objects = next_completion.aux_objects
+                        if next_completion.aux_outputs:
+                            if completion.aux_outputs is None:
+                                completion.aux_outputs = {}
+                            for name, spans in next_completion.aux_outputs.items():
+                                completion.aux_outputs.setdefault(name, []).extend(
+                                    spans
+                                )
                         completion.finish_reason = next_completion.finish_reason
                         completion.stop_reason = next_completion.stop_reason
                     else:
