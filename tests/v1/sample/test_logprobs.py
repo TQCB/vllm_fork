@@ -24,7 +24,6 @@ from tests.v1.sample.utils import (
 from vllm import SamplingParams, TokensPrompt
 from vllm.config.model import LogprobsMode
 from vllm.distributed import cleanup_dist_env_and_memory
-from vllm.distributed.aux_output_connector.fields import FIELD_BINDERS, FieldSpec
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
@@ -2007,27 +2006,22 @@ def test_multimodal_oov_prompt_logprobs(vllm_runner, llava_oov_model_path: str) 
         assert entry[image_token_id].rank == image_token_id + 1
 
 
-def test_sampled_aux_inline(vllm_runner, monkeypatch):
-    def snapshot(n, ctx):
-        return {"norm": ctx.hidden_states.float().norm(dim=-1, keepdim=True)}, {}
-
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setitem(
-        FIELD_BINDERS, "norm", FieldSpec(lambda model, config: snapshot, sampled=True)
-    )
+def test_inline_fields_include_chunked_prompt(vllm_runner):
     with vllm_runner(
         "facebook/opt-125m",
         enforce_eager=True,
         max_num_seqs=2,
         max_num_batched_tokens=8,
         enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        aux_output_config={"inline_fields": ["hidden_states"]},
     ) as runner:
-        on = SamplingParams(
-            temperature=0, max_tokens=3, ignore_eos=True, sampled_aux_fields=["norm"]
-        )
-        off = SamplingParams(temperature=0, max_tokens=3, ignore_eos=True)
-        first, second = runner.llm.generate(["Hello " * 20, "Hello"], [on, off])
-        scores = first.outputs[0].sampled_aux["norm"]
-        assert scores.shape == (3, 1)
-        assert np.isfinite(scores).all() and (scores > 0).all()
-        assert second.outputs[0].sampled_aux is None
+        params = SamplingParams(temperature=0, max_tokens=3, ignore_eos=True)
+        for request in runner.llm.generate(["Hello " * 20, "Hello"], params):
+            completion = request.outputs[0]
+            assert completion.aux_outputs is not None
+            spans = completion.aux_outputs["hidden_states"]
+            positions = [
+                span.start + i for span in spans for i in range(len(span.rows))
+            ]
+            assert positions == list(range(len(request.prompt_token_ids) + 2))

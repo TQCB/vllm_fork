@@ -10,6 +10,8 @@ import numpy as np
 import prometheus_client
 import pytest
 import torch
+from tokenizers import Tokenizer, models
+from transformers import TokenizersBackend
 
 from tests.v1.engine.utils import (
     NUM_PROMPT_LOGPROBS_UNDER_TEST,
@@ -24,6 +26,7 @@ from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
+    AuxOutputSpan,
     CompletionOutput,
     PoolingRequestOutput,
     RequestError,
@@ -2239,51 +2242,60 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
 
 @pytest.mark.parametrize("kind", list(RequestOutputKind))
 @pytest.mark.parametrize("read_first", [True, False])
-def test_sampled_aux_tracks_buffered_tokens(kind: RequestOutputKind, read_first: bool):
-    processor = OutputProcessor(tokenizer=None, collect_stats=False, stream_interval=2)
+def test_inline_fields_follow_stream_interval_and_stop(
+    kind: RequestOutputKind, read_first: bool
+):
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(
+            models.WordLevel({"a": 0, "b": 1, "end": 2, "extra": 3})
+        )
+    )
+    processor = OutputProcessor(tokenizer, collect_stats=False, stream_interval=2)
     queue = RequestOutputCollector(kind, request_id="a")
     request = EngineCoreRequest(
         request_id="a",
         external_req_id="a",
-        prompt_token_ids=[1, 2],
+        prompt_token_ids=[0] * 6,
         mm_features=None,
         arrival_time=0,
         lora_request=None,
         cache_salt=None,
         data_parallel_rank=None,
-        sampling_params=SamplingParams(
-            detokenize=False, output_kind=kind, sampled_aux_fields=["score"]
-        ),
+        sampling_params=SamplingParams(output_kind=kind, stop=["end"]),
         pooling_params=None,
     )
     processor.add_request(request, prompt=None, queue=queue)
     encoder, decoder = MsgpackEncoder(), MsgpackDecoder(EngineCoreOutput)
-    for token in range(3, 6):
+    early = None
+    for start, end, tokens in [(2, 6, [0]), (6, 7, [1]), (7, 9, [2, 3])]:
         output = EngineCoreOutput(
             request_id="a",
-            new_token_ids=[token],
-            sampled_aux={"score": np.array([[token - 1]], dtype=np.float32)},
-            finish_reason=FinishReason.LENGTH if token == 5 else None,
+            new_token_ids=tokens,
+            aux_outputs={
+                "score": [AuxOutputSpan(start, np.arange(start, end, dtype=np.float32))]
+            },
         )
         processor.process_outputs([decoder.decode(encoder.encode(output))])
-        if token == 3 and read_first:
+        if start == 2 and read_first:
             early = queue.get_nowait()
             if kind == RequestOutputKind.FINAL_ONLY:
                 assert early is None
             else:
                 assert isinstance(early, RequestOutput)
-                assert early.outputs[0].sampled_aux is not None
-                assert early.outputs[0].token_ids == [3]
-                np.testing.assert_array_equal(
-                    early.outputs[0].sampled_aux["score"], [[2]]
-                )
+                assert early.outputs[0].token_ids == [0]
     final = queue.get_nowait()
-    assert final is not None and final.finished
-    assert isinstance(final, RequestOutput)
+    assert isinstance(final, RequestOutput) and final.finished
     completion = final.outputs[0]
-    assert completion.sampled_aux is not None
-    expected = [4, 5] if read_first and kind == RequestOutputKind.DELTA else [3, 4, 5]
-    assert completion.token_ids == expected
-    np.testing.assert_array_equal(
-        completion.sampled_aux["score"], np.array(expected)[:, None] - 1
+    assert completion.aux_outputs is not None
+    delta = read_first and kind == RequestOutputKind.DELTA
+    assert completion.token_ids == ([1, 2] if delta else [0, 1, 2])
+    spans = completion.aux_outputs["score"]
+    assert [s.start for s in spans] == ([6, 7] if delta else [2, 6, 7])
+    rows = {s.start + i: value for s in spans for i, value in enumerate(s.rows)}
+    assert list(rows) == list(range(6 if delta else 2, 8))
+    assert [value for pos, value in rows.items() if pos >= 5] == (
+        [6, 7] if delta else [5, 6, 7]
     )
+    if isinstance(early, RequestOutput):
+        assert early.outputs[0].aux_outputs is not None
+        assert len(early.outputs[0].aux_outputs["score"]) == 1

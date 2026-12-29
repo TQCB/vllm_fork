@@ -1031,7 +1031,10 @@ class EngineCore:
                     reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
                 )
                 self._set_kv_cache_reclaimable(True)
-            if self.vllm_config.aux_output_config.enabled:
+            if (
+                self.vllm_config.aux_output_config.enabled
+                and not self.vllm_config.aux_output_config.inline_fields
+            ):
                 aux_connector = self.scheduler.aux_output_connector  # type: ignore
                 if (metadata := aux_connector.flush_metadata()) is not None:
                     self.collective_rpc("flush_aux_output", args=(metadata,))

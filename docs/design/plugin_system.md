@@ -186,101 +186,61 @@ ROCm gfx10xx previously matched the shared capability-10 check intended for NVID
 
 If you already set explicit prefill/decode grids, an unset `max_decode_cudagraph_capture_tokens` no longer supplies the former 8192-token budget on gfx10xx; set it to `8192` to preserve that bound.
 
-## Inline fields for generated tokens
+## Inline auxiliary tensors
 
-For prompt `[a, b]` and generation `[c, d]`, the rows predicting `c` and `d`
-come from `b` and `c`. Each `CompletionOutput.sampled_aux` array has one row
-per `token_ids` entry, including when `AsyncLLM.generate` returns buffered
-`RequestOutputKind.DELTA` chunks. No object store or routed experts are needed.
-Omitting `sampled_aux_fields` leaves `sampled_aux` unset.
-
-### Model outputs
-
-Register each field in a general plugin installed in the engine and workers.
-The default `ModelField()` contract is **packed**: return a tensor with the
-same leading dimension and order as the forward input, including padding.
-The connector selects the rows that predicted tokens. For an expensive head,
-register **selected** instead and project only the requested rows. For example,
-these two fields compute the same intermediate-layer signal:
-
-```python
-import torch
-
-from vllm.distributed.aux_output_connector.fields import FIELD_BINDERS, ModelField
-from vllm.distributed.aux_output_connector.sampled import get_sampled_aux_indices
-
-
-def register():
-    FIELD_BINDERS["norm"] = ModelField()
-    FIELD_BINDERS["fast_norm"] = ModelField(layout="selected")
-
-
-class ExampleModel(torch.nn.Module):
-    def forward(self, x):
-        h = self.first_layer(x)
-        indices = get_sampled_aux_indices()
-        self.aux = {}
-        if "norm" in indices:
-            self.aux["norm"] = h.norm(dim=-1, keepdim=True)
-        if "fast_norm" in indices:
-            self.aux["fast_norm"] = h[indices["fast_norm"]].norm(dim=-1, keepdim=True)
-        return self.last_layer(h)
-
-    def gather_aux_outputs(self) -> dict[str, torch.Tensor]:
-        outputs, self.aux = self.aux, {}
-        return outputs
-```
-
-Use these methods on the loaded model. The read-only index mapping is scoped
-to the forward. Each field has its own device indices in packed batch order,
-excluding unrequested sequences and incomplete prompt chunks. A selected
-field must return exactly those rows in that order. Do not infer the layout
-from the row count. The connector calls `gather_aux_outputs()` once after a
-forward requesting model fields. Reset temporary outputs on every forward.
-
-### Binder outputs
-
-For projections of final hidden states, register a binder instead. It receives
-only the selected rows and returns one named tensor without object metadata:
-
-```python
-from vllm.distributed.aux_output_connector.fields import FIELD_BINDERS, FieldSpec
-
-
-def bind_score(model, config):
-    def snapshot(num_rows, ctx):
-        return {"score": ctx.hidden_states.norm(dim=-1, keepdim=True)}, {}
-
-    return snapshot
-
-
-def register():
-    FIELD_BINDERS["score"] = FieldSpec(bind_score, sampled=True)
-```
-
-With this plugin installed:
+Use the Python API to return named tensors directly, without an object store:
 
 ```python
 from vllm import LLM, SamplingParams
 
-llm = LLM(model="facebook/opt-125m")
-params = SamplingParams(max_tokens=8, sampled_aux_fields=["score"])
-output = llm.generate("Hello", params)[0].outputs[0]
-for token, row in zip(output.token_ids, output.sampled_aux["score"], strict=True):
-    print(token, row[0])
+llm = LLM(
+    model="facebook/opt-125m",
+    enforce_eager=True,
+    aux_output_config={"inline_fields": ["hidden_states"]},
+)
+requests = llm.generate(["Hello", "Good morning"], SamplingParams(max_tokens=4))
+request = requests[0]
+completion = request.outputs[0]
+first_prediction = len(request.prompt_token_ids) - 1
+prediction_rows = {
+    span.start + i - first_prediction: row
+    for span in completion.aux_outputs["hidden_states"]
+    for i, row in enumerate(span.rows)
+    if span.start + i >= first_prediction
+}
 ```
 
-Both producers return device tensors `[rows, ...]` with stable trailing shapes
-and NumPy-compatible dtypes. Integer IDs and floating-point scores retain their
-dtype, except bfloat16 is promoted to float32. Compute rows independently:
-speculative candidates are copied before rejection, but only accepted tokens
-reach the caller. Do not synchronize the GPU or run collectives in producers.
+The engine captures all configured fields for **every request**. Filter on the
+consumer side as above. Each span starts at a zero-based absolute input position.
+For prompt `[a, b]` and output `[c, d]`, positions 0, 1 and 2 represent `a`, `b`
+and `c`. Rows 1 and 2 predict `c` and `d`; there is no forward pass for `d`.
+Cache hits leave gaps. Recomputed positions appear only once, so use `start`
+rather than assuming spans arrive in position order.
 
-Model fields require `enforce_eager=True` because graph replay bypasses Python
-forward code. Binder snapshots run outside the graph. This Python API supports
-CUDA and ROCm autoregressive generation without tensor, pipeline or prefill
-context parallelism, microbatching, KV-sharing fast prefill, streaming input
-or adaptive verification. It does not add an HTTP response field.
+Partial prefills wait for the next emitted chunk. Delta outputs carry new spans;
+cumulative and final outputs include all spans so far. Large tensors increase
+copy, transport and buffering costs. Leaving `inline_fields` empty disables this
+path and leaves `aux_outputs` unset.
+
+For a model plugin, save a signal during the forward pass, for example
+`self.score = intermediate.float().mean(dim=-1)`, and expose it on the model:
+
+```python
+def gather_aux_outputs(self) -> dict[str, torch.Tensor]:
+    return {"score": self.score}
+```
+
+Add `"score"` to `inline_fields` when running that model. Registered field
+binders such as `hidden_states` take precedence. Other names come from one
+call to the hook per step. Return tensors in packed forward order, including
+padding, with one leading row per input. The connector drops padding and
+rejected drafts. NumPy-compatible dtypes and trailing dimensions are preserved;
+bfloat16 is converted to float32.
+
+This mode requires eager CUDA or ROCm generation without tensor or pipeline
+parallelism, microbatching, fast KV-sharing prefill, adaptive verification or
+resumable input. It does not combine with routed-expert capture or object
+delivery (including top-k logprobs). It does not extend HTTP response schemas.
 
 ## Compatibility Guarantee
 

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Registry-driven capture of auxiliary output fields for inline and object delivery.
+"""Capture auxiliary fields for inline delivery or shared objects.
 
-A callable entry in `FIELD_BINDERS` (plain `FieldBinder` or
-`FieldSpec`) returns a `FieldSnapshot` yielding `{array_name: tensor}`
+Each entry in `FIELD_BINDERS` is a callable binder (plain `FieldBinder` or
+`FieldSpec`) that returns a `FieldSnapshot` yielding `{array_name: tensor}`
 GPU rows `[num_rows, ...]` and optional object metadata. Setting
 `tp_collective=True` on a `FieldSpec` runs its snapshot in lockstep on every
 TP rank of the output PP stage (e.g. vocab-parallel `topk_logprobs`).
@@ -15,7 +15,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -54,11 +54,10 @@ FieldBinder = Callable[[torch.nn.Module, "VllmConfig"], FieldSnapshot]
 
 @dataclass(frozen=True, slots=True)
 class FieldSpec:
-    """Object binders are not exposed to sampled requests unless opted in."""
+    """Callable binder with rank-participation metadata."""
 
     bind: FieldBinder
     tp_collective: bool = False
-    sampled: bool = False
 
     def __call__(
         self, model: torch.nn.Module, vllm_config: VllmConfig
@@ -275,31 +274,14 @@ def _bind_topk_logprobs(
     return _snapshot
 
 
-@dataclass(frozen=True, slots=True)
-class ModelField:
-    """Row layout returned by the model's `gather_aux_outputs` for this field."""
-
-    layout: Literal["packed", "selected"] = "packed"
-
-
-FIELD_BINDERS: dict[str, FieldBinder | ModelField] = {
+FIELD_BINDERS: dict[str, FieldBinder] = {
     HIDDEN_STATES: _bind_hidden_states,
     TOPK_LOGPROBS: FieldSpec(_bind_topk_logprobs, tp_collective=True),
 }
 
 
-def sampled_field(name: str) -> FieldSpec | ModelField | None:
-    # Object-only binders can expose full activations or require TP collectives.
-    spec = FIELD_BINDERS.get(name)
-    if isinstance(spec, ModelField):
-        return spec
-    if isinstance(spec, FieldSpec) and spec.sampled and not spec.tp_collective:
-        return spec
-    return None
-
-
 class AuxFieldCapturer:
-    """Bind object fields at initialization and sampled fields on first use."""
+    """Capture registered fields and packed tensors from the loaded model."""
 
     def __init__(
         self,
@@ -309,77 +291,57 @@ class AuxFieldCapturer:
         is_output_rank: bool = True,
     ) -> None:
         self._snapshots: dict[str, FieldSnapshot] = {}
-        for name in sorted(vllm_config.aux_output_config.aux_fields):
+        config = vllm_config.aux_output_config
+        self._model_fields: set[str] = set()
+        self._gather = None
+        inline = getattr(config, "inline_fields", ())
+        for name in sorted(config.aux_fields or inline):
+            if inline and name not in FIELD_BINDERS:
+                self._model_fields.add(name)
+                continue
+            if inline and name == TOPK_LOGPROBS:
+                raise ValueError("topk_logprobs requires object delivery")
             binder = FIELD_BINDERS[name]
-            assert not isinstance(binder, ModelField)
             if is_output_rank or getattr(binder, "tp_collective", False):
                 self._snapshots[name] = binder(model, vllm_config)
-
-        self._sampled: dict[str, FieldSnapshot | ModelField] = {}
-
-    def bind_sampled(
-        self, model: torch.nn.Module, config: VllmConfig, names: list[str]
-    ) -> None:
-        for name in names:
-            if name not in self._sampled:
-                spec = sampled_field(name)
-                if spec is None:
-                    raise ValueError(f"Unregistered sampled field: {name}")
-                self._sampled[name] = (
-                    spec if isinstance(spec, ModelField) else spec(model, config)
-                )
-
-    def snapshot_sampled(
-        self,
-        model: torch.nn.Module,
-        ctx: FieldCaptureContext,
-        indices: dict[str, torch.Tensor],
-        packed_rows: int,
-    ) -> dict[str, torch.Tensor]:
-        hidden, _ = _unpack_hidden_states(ctx)
-        gathered = None
-        tensors = {}
-        for name, index in indices.items():
-            source = self._sampled[name]
-            if isinstance(source, ModelField):
-                if gathered is None:
-                    gather = getattr(model, "gather_aux_outputs", None)
-                    if not callable(gather):
-                        raise ValueError(f"{name} requires gather_aux_outputs()")
-                    gathered = gather()
-                if name not in gathered:
-                    raise ValueError(f"gather_aux_outputs() omitted {name}")
-                rows = gathered[name]
-                if rows.ndim == 0 or rows.device != index.device:
-                    raise ValueError(f"{name}: expected rows on {index.device}")
-                if source.layout == "packed":
-                    if rows.shape[0] != packed_rows:
-                        raise ValueError(f"{name}: expected {packed_rows} packed rows")
-                    rows = rows[index]
-                elif source.layout == "selected":
-                    # The model may reuse its buffer before the copy stream finishes.
-                    rows = rows.clone()
-                else:
-                    raise ValueError(f"Unknown layout for {name}: {source.layout}")
-            else:
-                assert hidden is not None
-                selected = FieldCaptureContext(hidden_states=hidden[index])
-                values, meta = source(len(index), selected)
-                if meta or values.keys() != {name}:
-                    raise ValueError(f"Expected only {name} without object metadata")
-                rows = values[name].clone()
-            if not rows.ndim or len(rows) != len(index) or rows.device != index.device:
+        if self._model_fields:
+            self._gather = getattr(model, "gather_aux_outputs", None)
+            if not callable(self._gather):
                 raise ValueError(
-                    f"{name}: expected {len(index)} rows on {index.device}"
+                    f"Fields {sorted(self._model_fields)} require gather_aux_outputs()"
                 )
-            tensors[name] = (
-                rows.detach().float() if rows.dtype == torch.bfloat16 else rows.detach()
-            )
-        return tensors
 
     @property
     def has_fields(self) -> bool:
-        return bool(self._snapshots)
+        return bool(self._snapshots or self._model_fields)
+
+    def snapshot_inline(
+        self, num_rows: int, padded_rows: int, ctx: FieldCaptureContext
+    ) -> dict[str, torch.Tensor]:
+        tensors, metadata = self.snapshot(num_rows, ctx)
+        if self._gather is not None:
+            gathered = self._gather()
+            for name in self._model_fields:
+                rows = gathered[name]
+                if rows.ndim == 0 or len(rows) != padded_rows:
+                    raise ValueError(f"{name}: expected {padded_rows} packed rows")
+                tensors[name] = rows[:num_rows].detach().clone()
+        expected = self._snapshots.keys() | self._model_fields
+        if tensors.keys() != expected:
+            raise ValueError(
+                f"Expected one inline tensor per field: {sorted(expected)}"
+            )
+        for name, rows in tensors.items():
+            if not rows.ndim or len(rows) != num_rows:
+                raise ValueError(f"{name}: expected {num_rows} computed rows")
+            if (
+                metadata.get(f"{name}_dtype") == "bfloat16"
+                and rows.dtype == torch.int16
+            ):
+                rows = rows.view(torch.bfloat16)
+            if rows.dtype == torch.bfloat16:
+                tensors[name] = rows.float()
+        return tensors
 
     def snapshot(
         self,

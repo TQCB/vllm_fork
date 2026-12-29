@@ -25,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
 )
+from vllm.outputs import AuxOutputSpan
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
@@ -235,7 +236,48 @@ class AuxOutputConnectorMetadata:
 class AuxRequestOutput:
     token_start: int
     rows: np.ndarray | None = None
-    sampled: dict[str, np.ndarray] | None = None
+    fields: dict[str, np.ndarray] | None = None
+
+
+@dataclass(slots=True)
+class InlineRows:
+    """Keep coverage across preemptions, but payloads only until the next emission."""
+
+    covered: list[tuple[int, int]] = field(default_factory=list)
+    pending: dict[str, list[AuxOutputSpan]] = field(default_factory=dict)
+
+    def append(self, start: int, fields: dict[str, np.ndarray], limit: int) -> None:
+        end = min(start + len(next(iter(fields.values()))), limit)
+        if end <= start:
+            return
+        # A resumed request can recompute a previously cached gap before
+        # overlapping positions that were already delivered.
+        cursor = start
+        origin = start
+        merged = []
+        for lo, hi in self.covered:
+            if cursor < min(lo, end):
+                self._append_slice(fields, origin, cursor, min(lo, end))
+            cursor = max(cursor, hi)
+            if hi < start or lo > end:
+                merged.append((lo, hi))
+            else:
+                start, end = min(start, lo), max(end, hi)
+        if cursor < end:
+            self._append_slice(fields, origin, cursor, end)
+        self.covered = sorted([*merged, (start, end)])
+
+    def _append_slice(
+        self, fields: dict[str, np.ndarray], origin: int, lo: int, hi: int
+    ) -> None:
+        for name, rows in fields.items():
+            self.pending.setdefault(name, []).append(
+                AuxOutputSpan(lo, rows[lo - origin : hi - origin])
+            )
+
+    def take(self) -> dict[str, list[AuxOutputSpan]] | None:
+        pending, self.pending = self.pending, {}
+        return pending or None
 
 
 class AuxOutputSchedulerConnector(ABC):

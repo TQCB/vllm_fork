@@ -2383,6 +2383,43 @@ def test_prefill_progress_reports_each_partial_chunk(enabled: bool):
     assert step([7]) == [([7], None)]
 
 
+def test_inline_fields_buffer_prefill_and_trim_stop():
+    scheduler = create_scheduler(max_num_batched_tokens=16, max_model_len=64)
+    request = create_requests(1, num_tokens=24, stop_token_ids=[42])[0]
+    scheduler.add_request(request)
+    rid = request.request_id
+
+    def step(start: int, end: int, tokens: list[int]):
+        result = scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(
+                req_ids=[rid],
+                sampled_token_ids=[tokens],
+                aux_output_connector_output={
+                    rid: AuxRequestOutput(
+                        start, fields={"score": np.arange(start, end)}
+                    )
+                },
+            ),
+        )
+        return [output for batch in result.values() for output in batch.outputs]
+
+    assert not step(0, 16, [])
+    [output] = step(16, 24, [10])
+    assert output.aux_outputs is not None
+    spans = output.aux_outputs["score"]
+    assert [span.start for span in spans] == [0, 16]
+    np.testing.assert_array_equal(
+        np.concatenate([s.rows for s in spans]), np.arange(24)
+    )
+    [output] = step(24, 27, [42, 43, 44])
+    assert output.new_token_ids == [42]
+    assert output.aux_outputs is not None
+    [span] = output.aux_outputs["score"]
+    assert span.start == 24
+    np.testing.assert_array_equal(span.rows, [24])
+
+
 def test_prefill_progress_is_throttled():
     """Reports are 1/32 of the prompt apart, except when the work left grows."""
     scheduler = create_scheduler(

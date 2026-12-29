@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Request validation for inline and object auxiliary outputs."""
+"""Checks of the requests of an engine that delivers auxiliary outputs as
+objects."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm.distributed.aux_output_connector.fields import ModelField, sampled_field
 from vllm.distributed.aux_output_connector.object_store import aux_object_cache_salt
 from vllm.exceptions import VLLMValidationError
-from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -39,46 +38,9 @@ def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) 
     Prompt block hashes a frontend computed carry the client's salt, so the
     engine hashes the prompt itself."""
     config = vllm_config.aux_output_config
+    if config.inline_fields and request.resumable:
+        raise VLLMValidationError("inline_fields do not support streaming input")
     params = request.sampling_params
-    if params is not None and (names := params.sampled_aux_fields):
-        if (
-            not isinstance(names, list)
-            or not all(
-                isinstance(n, str) and sampled_field(n) is not None for n in names
-            )
-            or len(set(names)) != len(names)
-        ):
-            raise VLLMValidationError(
-                "Expected unique registered sampled auxiliary fields",
-                parameter="sampled_aux_fields",
-            )
-        parallel = vllm_config.parallel_config
-        if (
-            any(isinstance(sampled_field(n), ModelField) for n in names)
-            and not vllm_config.model_config.enforce_eager
-        ):
-            raise VLLMValidationError(
-                "Model auxiliary fields require enforce_eager=True",
-                parameter="sampled_aux_fields",
-            )
-        spec = vllm_config.speculative_config
-        if (
-            not current_platform.is_cuda_alike()
-            or vllm_config.model_config.is_diffusion
-            or (spec and spec.enable_adaptive_verification)
-            or request.resumable
-            or parallel.tensor_parallel_size != 1
-            or parallel.pipeline_parallel_size != 1
-            or parallel.prefill_context_parallel_size != 1
-            or parallel.use_ubatching
-            or vllm_config.cache_config.kv_sharing_fast_prefill
-        ):
-            raise VLLMValidationError(
-                "Sampled fields require single-rank autoregressive GPU execution "
-                "without adaptive verification, streaming input, microbatching "
-                "or KV-sharing fast prefill",
-                parameter="sampled_aux_fields",
-            )
     key_prefix = config.object_key_prefix
     if key_prefix is None or not config.enabled or params is None:
         for name in ("aux_output_start", "aux_output_end"):

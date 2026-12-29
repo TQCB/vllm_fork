@@ -39,7 +39,6 @@ from vllm.distributed.aux_output_connector.routed_experts import (
     publish_routed_experts,
     routed_experts_keys,
 )
-from vllm.distributed.aux_output_connector.sampled import SampledRows
 from vllm.distributed.aux_output_connector.store import (
     BackgroundBlockObjectStore,
     BlockObjectStore,
@@ -274,9 +273,7 @@ class PendingAuxOutput:
     # Object delivery: the run each request's rows go to.
     runs: dict[str, _ObjectRun] = field(default_factory=dict)
     copy_slices: list[slice] | None = None
-    sampled_spans: dict[str, dict[str, slice]] | None = None
-    sampled_tensors: dict[str, torch.Tensor] | None = None
-    sampled_arrays: dict[str, np.ndarray] | None = None
+    inline_starts_gpu: torch.Tensor | None = None
 
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
@@ -284,18 +281,13 @@ class PendingAuxOutput:
         """Enqueue asynchronous D2H copies; call on the output copy stream."""
         self.num_sampled = num_sampled
         self.num_rejected = num_rejected
-        if self.copy_slices == [] and not self.sampled_tensors:
-            return
-        slot = self.connector._next_d2h_slot()
-        if self.sampled_tensors:
-            self.sampled_arrays = {
-                name: self.connector._copy_to_pinned_cpu(
-                    tensor, f"sampled:{name}", slot
-                )
-                for name, tensor in self.sampled_tensors.items()
-            }
         if self.copy_slices == []:
             return
+        slot = self.connector._next_d2h_slot()
+        if self.inline_starts_gpu is not None:
+            self.token_starts = self.connector._copy_to_pinned_cpu(
+                self.inline_starts_gpu, "", slot
+            )
         if self.routed_experts_gpu is not None:
             self.routed_experts = self.connector._copy_to_pinned_cpu(
                 self.routed_experts_gpu, "routed_experts", slot
@@ -310,24 +302,20 @@ class PendingAuxOutput:
             )
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
-        outputs = self.connector.process_output(self)
-        if self.sampled_spans:
-            assert self.sampled_arrays is not None
-            for req_id, start, _, sampled, kept in self.kept_slices():
-                spans = self.sampled_spans.get(req_id)
-                if not spans or not sampled:
-                    continue
-                if req_id not in outputs:
-                    outputs[req_id] = AuxRequestOutput(
-                        start + kept.stop - kept.start - sampled
-                    )
-                fields = {}
-                for name, span in spans.items():
-                    assert sampled <= span.stop - span.start
-                    # Returned arrays must outlive reuse of the pinned copy slot.
-                    fields[name] = self.sampled_arrays[name][span][:sampled].copy()
-                outputs[req_id].sampled = fields
-        return outputs
+        if self.inline_starts_gpu is not None:
+            # Output spans can outlive reuse of the pinned ring slot.
+            return {
+                req_id: AuxRequestOutput(
+                    start,
+                    fields={
+                        name: rows[kept].copy()
+                        for name, rows in self.field_arrays.items()
+                    },
+                )
+                for req_id, start, _, _, kept in self.kept_slices()
+                if kept.start < kept.stop
+            }
+        return self.connector.process_output(self)
 
     def take_dropped_objects(self) -> list[str] | None:
         return self.connector.take_dropped_objects()
@@ -378,7 +366,9 @@ class PendingAuxOutput:
 
 
 class AuxOutputWorkerConnector(ABC):
-    """Sampled fields travel inline independently of the storage backend."""
+    """Own capture and backend resources on the output worker. An instance
+    delivers every request's rows one way, chosen at construction by
+    `get_aux_output_connector`."""
 
     # Class-level defaults keep unit tests constructing subclasses via
     # `object.__new__` safe without duplicating internal ring state.
@@ -387,7 +377,7 @@ class AuxOutputWorkerConnector(ABC):
     _max_num_batched_tokens: int = 0
     _field_capturer: AuxFieldCapturer | None = None
     _uses_aux_hidden_states: bool = False
-    _sampled_rows: SampledRows | None = None
+    _inline_fields: bool = False
 
     def __init__(
         self,
@@ -398,7 +388,7 @@ class AuxOutputWorkerConnector(ABC):
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         aux_cfg = vllm_config.aux_output_config
         self._model = model
-        self.sampled_requests: dict[str, list[str]] = {}
+        self._inline_fields = bool(aux_cfg.inline_fields)
         self._capturer: RoutedExpertsCapturer | None = None
         if aux_cfg.enable_return_routed_experts:
             capturer = RoutedExpertsCapturer(
@@ -510,16 +500,6 @@ class AuxOutputWorkerConnector(ABC):
     def _capture_slices(self, input_batch: InputBatch) -> list[slice] | None:
         return None
 
-    def add_sampled_request(self, req_id: str, names: list[str]) -> None:
-        if self._field_capturer is None:
-            self._field_capturer = AuxFieldCapturer(self._model, self._vllm_config)
-        self._field_capturer.bind_sampled(self._model, self._vllm_config, names)
-        self.sampled_requests[req_id] = names
-
-    def prepare_sampled_rows(self, batch: InputBatch) -> SampledRows:
-        self._sampled_rows = SampledRows.from_batch(batch, self.sampled_requests)
-        return self._sampled_rows
-
     def prepare_output(
         self,
         input_batch: InputBatch,
@@ -531,17 +511,35 @@ class AuxOutputWorkerConnector(ABC):
         binders (such as vocab-parallel `topk_logprobs`) run in lockstep;
         non-owning TP ranks drop their local results and return `None`.
         """
-        sampled, self._sampled_rows = self._sampled_rows, None
-        storage = self._step_metadata is not None
-        if not (sampled and sampled.indices) and (
-            not storage or (not self._owns_output() and self._field_capturer is None)
+        if not self._inline_fields and (
+            self._step_metadata is None
+            or (not self._owns_output() and self._field_capturer is None)
         ):
             return None
 
         request_ids = list(input_batch.req_ids)
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
-        slices = self._capture_slices(input_batch) if storage else []
+        if self._inline_fields:
+            assert self._field_capturer is not None
+            # CPU counts can still include rejected drafts from an in-flight step.
+            n = len(request_ids)
+            starts = (
+                input_batch.seq_lens[:n] - input_batch.query_start_loc[: n + 1].diff()
+            )
+            return PendingAuxOutput(
+                connector=self,
+                request_ids=request_ids,
+                token_starts=input_batch.num_computed_tokens_np,
+                query_start_loc=query_start_loc,
+                inline_starts_gpu=starts,
+                field_tensors_gpu=self._field_capturer.snapshot_inline(
+                    num_rows,
+                    input_batch.num_tokens_after_padding,
+                    capture_ctx or FieldCaptureContext(),
+                ),
+            )
+        slices = self._capture_slices(input_batch)
         capture_ctx = replace(capture_ctx or FieldCaptureContext(), row_slices=slices)
         field_tensors_gpu: dict[str, torch.Tensor] = {}
         extra_metadata: dict[str, str] = {}
@@ -549,7 +547,7 @@ class AuxOutputWorkerConnector(ABC):
             field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
                 num_rows, capture_ctx
             )
-        if storage and not self._owns_output():
+        if not self._owns_output():
             return None
         routed_experts_gpu = (
             select_rows(self._capturer.snapshot_routing_data(num_rows), slices)
@@ -566,17 +564,6 @@ class AuxOutputWorkerConnector(ABC):
             extra_metadata=extra_metadata,
             copy_slices=slices,
         )
-        if sampled and sampled.indices:
-            assert self._field_capturer is not None
-            pending_output.sampled_spans = sampled.spans
-            pending_output.sampled_tensors = self._field_capturer.snapshot_sampled(
-                self._model,
-                capture_ctx,
-                sampled.indices,
-                input_batch.num_tokens_after_padding,
-            )
-        if not storage:
-            return pending_output
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
                 "auxiliary output step outputs are not consumed in order"
@@ -606,7 +593,6 @@ class AuxOutputWorkerConnector(ABC):
         deferred to that step's process_output.
         """
         self._step_metadata = metadata
-        self._sampled_rows = None
         if not self._owns_output() or metadata is None:
             return
         assert not metadata.requests.keys() & metadata.finished_requests, (
@@ -650,12 +636,14 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Create the output data plane once the KV cache layout is resolved."""
-        # Every TP rank participates in capture collectives, but only the
-        # executor output rank owns the auxiliary output data plane.
-        if self._capturer is None or not get_tp_group().is_first_rank:
+        if self._inline_fields:
+            self._field_capturer = AuxFieldCapturer(self._model, self._vllm_config)
+            return
+        if not get_tp_group().is_first_rank:
             return
 
         vllm_config = self._vllm_config
+        assert self._capturer is not None
         shape_per_token = self._capturer.shape_per_token
         dtype: np.dtype[Any] = np.dtype(self._capturer.output_dtype_name)
         num_objects, hash_block_size = retained_objects(vllm_config, kv_cache_config)
@@ -1169,12 +1157,10 @@ def get_aux_output_connector(
     return InlineAuxOutputWorkerConnector(model=model, vllm_config=vllm_config)
 
 
-def attach_aux_output_connector(
-    runner: Any, *, sampled: bool = False
-) -> AuxOutputWorkerConnector | None:
+def attach_aux_output_connector(runner: Any) -> AuxOutputWorkerConnector | None:
     """Create and bind the runner's AuxOutput connector once enabled."""
     connector = runner.aux_output_connector
-    if connector is None and (sampled or runner.vllm_config.aux_output_config.enabled):
+    if connector is None and runner.vllm_config.aux_output_config.enabled:
         connector = get_aux_output_connector(runner.model, runner.vllm_config)
         runner.aux_output_connector = connector
         if connector.uses_aux_hidden_states:

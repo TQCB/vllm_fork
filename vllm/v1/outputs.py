@@ -365,16 +365,6 @@ class ModelRunnerOutput:
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
-    def accepted_aux(self, req_id: str, count: int) -> dict[str, np.ndarray] | None:
-        if not count or not self.aux_output_connector_output:
-            return None
-        output = self.aux_output_connector_output.get(req_id)
-        if output is None or output.sampled is None:
-            return None
-        fields = output.sampled
-        assert all(len(rows) >= count for rows in fields.values())
-        return {name: rows[:count] for name, rows in fields.items()}
-
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
