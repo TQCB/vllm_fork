@@ -23,10 +23,12 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxRequestOutput,
     InlineAuxOutputSchedulerConnector,
+    create_aux_output_scheduler_connector,
     retained_objects,
 )
 from vllm.distributed.ec_transfer import (
@@ -85,7 +87,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.engine import CheckpointState, FinishReason
+from vllm.v1.engine import CheckpointState, EngineCoreOutput, FinishReason
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -2383,41 +2385,101 @@ def test_prefill_progress_reports_each_partial_chunk(enabled: bool):
     assert step([7]) == [([7], None)]
 
 
-def test_inline_fields_buffer_prefill_and_trim_stop():
+def _inline_scheduler() -> Scheduler:
     scheduler = create_scheduler(max_num_batched_tokens=16, max_model_len=64)
+    scheduler.vllm_config.aux_output_config = AuxOutputConfig(inline_fields=["score"])
+    scheduler.aux_output_connector = create_aux_output_scheduler_connector(
+        scheduler.vllm_config, scheduler.kv_cache_manager
+    )
+    return scheduler
+
+
+def _inline_step(
+    scheduler: Scheduler,
+    rid: str,
+    start: int,
+    rows: np.ndarray,
+    tokens: list[int],
+    *,
+    abort: bool = False,
+) -> list[EngineCoreOutput]:
+    scheduled = scheduler.schedule()
+    assert scheduled.aux_output_connector_metadata is None
+    if abort:
+        scheduler.finish_requests(rid, RequestStatus.FINISHED_ABORTED)
+    result = scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(
+            req_ids=[rid],
+            sampled_token_ids=[tokens],
+            aux_output_connector_output={
+                rid: AuxRequestOutput(start, fields={"score": rows})
+            },
+        ),
+    )
+    return [out for batch in result.values() for out in batch.outputs]
+
+
+def test_inline_fields_buffer_prefill_and_trim_stop():
+    scheduler = _inline_scheduler()
     request = create_requests(1, num_tokens=24, stop_token_ids=[42])[0]
     scheduler.add_request(request)
     rid = request.request_id
 
-    def step(start: int, end: int, tokens: list[int]):
-        result = scheduler.update_from_output(
-            scheduler.schedule(),
-            ModelRunnerOutput(
-                req_ids=[rid],
-                sampled_token_ids=[tokens],
-                aux_output_connector_output={
-                    rid: AuxRequestOutput(
-                        start, fields={"score": np.arange(start, end)}
-                    )
-                },
-            ),
-        )
-        return [output for batch in result.values() for output in batch.outputs]
-
-    assert not step(0, 16, [])
-    [output] = step(16, 24, [10])
+    assert not _inline_step(scheduler, rid, 0, np.arange(16), [])
+    [output] = _inline_step(scheduler, rid, 16, np.arange(16, 24), [10])
     assert output.aux_outputs is not None
     spans = output.aux_outputs["score"]
     assert [span.start for span in spans] == [0, 16]
     np.testing.assert_array_equal(
         np.concatenate([s.rows for s in spans]), np.arange(24)
     )
-    [output] = step(24, 27, [42, 43, 44])
+    [output] = _inline_step(scheduler, rid, 24, np.arange(24, 27), [42, 43, 44])
     assert output.new_token_ids == [42]
     assert output.aux_outputs is not None
     [span] = output.aux_outputs["score"]
     assert span.start == 24
     np.testing.assert_array_equal(span.rows, [24])
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_inline_fields_survive_preemption_but_not_request_reuse(abort: bool):
+    scheduler = _inline_scheduler()
+    request = create_requests(1, num_tokens=24, max_tokens=1)[0]
+    rid = request.request_id
+    scheduler.add_request(request)
+
+    assert not _inline_step(scheduler, rid, 0, np.arange(16), [])
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert not _inline_step(scheduler, rid, 0, np.full(16, -1), [])
+    outputs = _inline_step(scheduler, rid, 16, np.arange(16, 24), [7], abort=abort)
+    if abort:
+        assert not outputs
+    else:
+        [out] = outputs
+        assert out.finished and out.aux_outputs is not None
+        np.testing.assert_array_equal(
+            np.concatenate([s.rows for s in out.aux_outputs["score"]]), np.arange(24)
+        )
+
+    scheduler.add_request(
+        create_requests(1, num_tokens=3, max_tokens=1, req_ids=[rid])[0]
+    )
+    [out] = _inline_step(scheduler, rid, 0, np.arange(30, 33), [8])
+    assert out.aux_outputs is not None
+    [span] = out.aux_outputs["score"]
+    np.testing.assert_array_equal(span.rows, [30, 31, 32])
+
+
+def test_inline_fields_reject_missing_worker_output():
+    scheduler = _inline_scheduler()
+    request = create_requests(1, num_tokens=24)[0]
+    scheduler.add_request(request)
+    with pytest.raises(AssertionError, match="missing inline fields"):
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+        )
 
 
 def test_prefill_progress_is_throttled():
@@ -3257,6 +3319,7 @@ def test_preemption_processes_stale_aux_output():
     scheduler_output = scheduler.schedule()
     scheduler.running.remove(request)
     scheduler.aux_output_connector = Mock()
+    scheduler.aux_output_connector.process_step.return_value = (None, None)
     scheduler._preempt_request(request, 0.0)
     scheduler.aux_output_connector.request_finished.assert_called_once_with(request)
 
@@ -3271,7 +3334,9 @@ def test_preemption_processes_stale_aux_output():
         ),
     )
 
-    scheduler.aux_output_connector.take_output.assert_called_once_with(request, None)
+    scheduler.aux_output_connector.process_step.assert_called_once_with(
+        request, None, emit=True
+    )
 
 
 def test_prefix_cache_stats_not_recorded_when_caching_disabled():

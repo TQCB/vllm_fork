@@ -12,7 +12,6 @@ from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.distributed.aux_output_connector.connector import (
-    InlineRows,
     create_aux_output_scheduler_connector,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -525,7 +524,7 @@ class Scheduler(SchedulerInterface):
 
         self.aux_output_connector = (
             create_aux_output_scheduler_connector(vllm_config, self.kv_cache_manager)
-            if vllm_config.aux_output_config.uses_storage
+            if vllm_config.aux_output_config.enabled
             else None
         )
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
@@ -2924,19 +2923,12 @@ class Scheduler(SchedulerInterface):
             should_emit_output = bool(
                 new_token_ids or pooler_output is not None or stopped
             )
-            if (
-                (aux := model_runner_output.aux_output_connector_output)
-                and (result := aux.get(req_id)) is not None
-                and result.fields
-            ):
-                if request.inline_rows is None:
-                    request.inline_rows = InlineRows()
-                request.inline_rows.append(
-                    result.token_start, result.fields, request.num_tokens - 1
-                )
-            if self.aux_output_connector is not None and should_emit_output:
-                routed_experts = self.aux_output_connector.take_output(
-                    request, model_runner_output.aux_output_connector_output
+            aux_outputs = None
+            if self.aux_output_connector is not None:
+                routed_experts, aux_outputs = self.aux_output_connector.process_step(
+                    request,
+                    model_runner_output.aux_output_connector_output,
+                    emit=should_emit_output,
                 )
             if should_emit_output:
                 prefill_stats = request.take_prefill_stats()
@@ -3035,9 +3027,7 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
-                        aux_outputs=request.inline_rows.take()
-                        if request.inline_rows
-                        else None,
+                        aux_outputs=aux_outputs,
                     )
                 )
             else:
